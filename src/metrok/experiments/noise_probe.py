@@ -13,6 +13,9 @@ Por lote:
 O tamanho e o sinal do ajuste são aleatórios: a dissonância só diz ONDE mexer.
 Controles: `random` (neurônio ao acaso) e `backprop` (referência de acurácia e de tempo).
 
+`sparse k`: caminho de culpa largo; a dissonância desce só pelos k mais dissonantes de cada
+camada e só eles recebem o ajuste (custo proporcional a k). Ver sparse_path.
+
 `spread` e `source`: sem ruído e sem teste. Correção única na rede toda, dirigida pela
 dissonância (Δθ × atividade de entrada) e pesada por neurônio (ver neuron_weights).
 
@@ -26,6 +29,7 @@ import time
 
 import torch
 import torch.nn.functional as F
+from torch.nn import grad as nn_grad
 
 from metrok.data.cifar import make_cifar10
 from metrok.data.mnist import make_mnist
@@ -35,8 +39,10 @@ from metrok.models.conv import SmallCNN
 from metrok.models.mlp import MLP
 from metrok.seeding import STREAM_DATA, load_shared_init, make_generator, seed_everything
 
+torch._dynamo.config.recompile_limit = 64  # uma compilação por forma de camada e por k
+
 STREAM_NOISE = 4_000
-DIRECTED = ("spread", "source")
+DIRECTED = ("spread", "source", "sparse")
 
 
 def build(task: str):
@@ -161,11 +167,88 @@ def directed_step(model, x, y, mode, k, args):
         model.set_param_grads(li, cache.acts[li], d * per_neuron(w, d))
         g_w, g_b = layer.weight.grad, layer.bias.grad
         norm = torch.sqrt(g_w.square().sum() + g_b.square().sum()).clamp_min(1e-30)
-        c = args.lr * layer.weight.norm() / norm
+        c = args.lr_now * layer.weight.norm() / norm
         layer.weight -= c * g_w
         layer.bias -= c * g_b
         layer.weight.grad = layer.bias.grad = None
     return True
+
+
+@torch.no_grad()
+def sparse_path(model, cache, y, k: int, span: float, beta: float, K: float):
+    """Caminho de culpa largo: em cada camada, só os k mais dissonantes passam a dissonância
+    para baixo, e só pelos pesos deles (fatia das linhas/filtros). A transposta custa k·C em vez
+    de C·C, então o custo cresce com k e não com a largura da rede.
+
+    Devolve, por camada (ordem de model.layers), os índices escolhidos e o Δθ deles (B, k, ...)."""
+    layers = model.layers
+    n = len(layers)
+    p = cache.logits.softmax(1)
+    th_out = span * math.pi * (1 - p)
+    target = span * math.pi * (1 - F.one_hot(y, p.shape[1]).to(p.dtype))
+    d = beta * (target - th_out)
+    chosen, deltas = [None] * n, [None] * n
+    idx = neuron_reduce(d).topk(min(k, d.shape[1])).indices
+    chosen[-1], deltas[-1] = idx, d[:, idx]
+    th_up, d_up = th_out[:, idx], d[:, idx]
+    for h in range(n - 1, 0, -1):
+        a = cache.acts[h]
+        diff = _phase_diff(th_up, d_up)
+        shape2 = torch.Size((2 * a.shape[0], *a.shape[1:]))
+        t = model.transpose(h, diff, shape2, weight=layers[h].weight[idx])
+        th, d_th = _phase_drive(a, t, span, K)
+        idx = neuron_reduce(d_th).topk(min(k, d_th.shape[1])).indices
+        chosen[h - 1], deltas[h - 1] = idx, d_th[:, idx]
+        th_up, d_up = th[:, idx], d_th[:, idx]
+    return chosen, deltas
+
+
+def row_grads(model, li: int, a_in: torch.Tensor, s: torch.Tensor):
+    """Pseudo-gradiente só das linhas/filtros escolhidos (s tem forma (B, k, ...)): custo k·C."""
+    layer = model.layers[li]
+    n = s.shape[0]
+    if isinstance(layer, torch.nn.Linear):
+        return s.T @ model._input_for(layer, a_in) / n, s.mean(0)
+    shape = (s.shape[1], *layer.weight.shape[1:])
+    gw = nn_grad.conv2d_weight(
+        a_in, shape, s, layer.stride, layer.padding, layer.dilation, layer.groups
+    )
+    return gw / n, s.sum((0, 2, 3)) / n
+
+
+@torch.no_grad()
+def sparse_updates(model, x, y, k, args):
+    cache = model.forward_cache(x)
+    chosen, deltas = sparse_path(model, cache, y, k, args.span, args.beta, args.K)
+    return [
+        (idx, *row_grads(model, li, cache.acts[li], d))
+        for li, (idx, d) in enumerate(zip(chosen, deltas))
+    ]
+
+
+@torch.no_grad()
+def sparse_step(model, x, y, k, args):
+    """Ajuste só nos escolhidos, no sentido Δθ × atividade de entrada. O passo das linhas
+    escolhidas tem norma η·‖W[escolhidos]‖."""
+    for layer, (idx, g_w, g_b) in zip(model.layers, sparse_updates(model, x, y, k, args)):
+        norm = torch.sqrt(g_w.square().sum() + g_b.square().sum()).clamp_min(1e-30)
+        c = args.lr_now * layer.weight[idx].norm() / norm
+        layer.weight[idx] -= c * g_w
+        layer.bias[idx] -= c * g_b
+    return True
+
+
+def sparse_align(model, x, y, k, args) -> list[float]:
+    """cos entre o ajuste e −∇ do backprop, só nas linhas escolhidas (qualidade do sentido)."""
+    model.zero_grad(set_to_none=True)
+    F.cross_entropy(model(x), y).backward()
+    grads = [layer.weight.grad.clone() for layer in model.layers]
+    model.zero_grad(set_to_none=True)
+    ups = sparse_updates(model, x, y, k, args)
+    return [
+        F.cosine_similarity(g_w.flatten(), gr[idx].flatten(), 0).item()
+        for (idx, g_w, _), gr in zip(ups, grads)
+    ]
 
 
 def align(model, x, y, mode, k, args) -> list[float]:
@@ -302,10 +385,16 @@ def run(args, select, k, sigma, device):
         tag = f"spread p={args.power} η={args.lr}"
     elif select == "source":
         tag = f"source k={k} η={args.lr}"
+    elif select == "sparse":
+        tag = f"sparse k={k} η={args.lr}"
     else:
         tag = f"{select} k={k} σ={sigma}"
     if select == "path" and args.prop_k:
         tag += f" prop={args.prop_k}"
+    if args.decay == "cos" and select in DIRECTED:
+        tag += " cos"
+    total = args.epochs * math.ceil(len(train) / args.batch_size)
+    step_i = 0
     out = []
     for ep in range(args.epochs):
         torch.cuda.synchronize(device)
@@ -316,18 +405,28 @@ def run(args, select, k, sigma, device):
                 F.cross_entropy(model(x), y).backward()
                 opt.step()
             elif select in DIRECTED:
-                directed_step(model, x, y, select, k, args)
+                frac = step_i / total
+                mult = 0.5 * (1 + math.cos(math.pi * frac)) if args.decay == "cos" else 1.0
+                args.lr_now = args.lr * mult
+                if select == "sparse":
+                    sparse_step(model, x, y, k, args)
+                else:
+                    directed_step(model, x, y, select, k, args)
             else:
                 vi = torch.randint(len(train), (args.batch_size,), generator=g_val, device=device)
                 xv, yv = train.prep(train.x[vi]), train.y[vi]
                 acc_n += noise_step(model, x, y, xv, yv, select, k, sigma, scale, g, args)
             steps += 1
+            step_i += 1
         torch.cuda.synchronize(device)
         dt = time.perf_counter() - t0
         acc = accuracy(model, test)
         out.append((acc, dt))
         if select in DIRECTED:
-            cos = align(model, x, y, select, k, args)
+            if select == "sparse":
+                cos = sparse_align(model, x, y, k, args)
+            else:
+                cos = align(model, x, y, select, k, args)
             extra = "  cos " + " ".join(f"{c:.2f}" for c in cos)
         else:
             extra = "" if opt is not None else f"  aceitos {100 * acc_n / steps:.0f}%"
@@ -348,6 +447,9 @@ def main():
     p.add_argument("--batch-size", type=int, default=128)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--device", default="cuda")
+    p.add_argument(
+        "--decay", default="none", choices=["none", "cos"], help="passo η ao longo do treino"
+    )
     p.add_argument("--half", action="store_true", help="spread/source: transposta em fp16")
     p.add_argument("--power", type=float, default=2.0, help="spread: expoente de d/d_max")
     p.add_argument("--lr", type=float, default=1e-3, help="spread/source: passo = η·‖W‖")

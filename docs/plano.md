@@ -110,10 +110,48 @@ sozinha custava mais que um passo inteiro de backprop.
   camadas de baixo vai a 0: quase só a saída aprende, e com p = 4 e k = 1 a rede diverge.
 - A versão source k = 8 (a origem espalhando a correção pelos vizinhos) teve o melhor pico, 48,1%.
 
+### Caminho de culpa largo e esparso (`--select sparse --k K --decay cos`)
+
+Objetivo: um custo que cresça com o número de neurônios corrigidos (k), e não com a largura da
+rede, sem perder o sentido do ajuste. Em cada camada, só os k mais dissonantes passam a
+dissonância para baixo, e só pelos pesos deles. Só eles recebem o ajuste (Δθ × atividade de
+entrada). A transposta e o gradiente dos pesos custam k·C em vez de C·C. Passo η·‖W[escolhidos]‖
+com η = 0,01 decaindo em cosseno, span 0,1, CIFAR-10, 1 seed, 50 épocas. Com k = 128 a dissonância
+passa por todos os neurônios (referência completa). Com k grande, a conta bate com a versão
+completa (diferença ~1e-9).
+
+| Versão | Pico (época) | Final (50) | Tempo × backprop | cos com ∇ nos escolhidos, época 50 (camadas 1–3) |
+|---|---|---|---|---|
+| Backprop (Adam) | 58,0% (16) | 55,2% | 1,0 (1,78 s) | — |
+| k = 8 | 39,0% (2) | 33,3% | 1,4 | −0,24 / −0,10 / 0,00 |
+| **k = 16** | **47,1% (47)** | **47,0%** | 1,5 | 0,75 / 0,89 / 0,95 |
+| k = 32 | 44,3% (10) | 44,0% | 1,7 | 0,87 / 0,95 / 0,97 |
+| k = 128 (todos) | 43,1% (4) | 41,1% | 1,8 | 0,97 / 0,98 / 0,97 |
+
+Custo por passo em redes mais largas (mesma CNN, lote 128, ms por passo):
+
+| Canais | Backprop | k = 8 | k = 32 | k = 128 | todos |
+|---|---|---|---|---|---|
+| 32-64-128 | 5,1 | 4,8 | 5,1 | 6,8 | 6,8 |
+| 128-256-512 | 32,5 | 18,9 | 20,1 | 44,4 | 77,3 |
+| 256-512-1024 | 146,2 | 55,9 | 58,5 | 97,9 | 161,7 |
+
+- **O sentido do ajuste volta com k = 16.** Com 1 neurônio por camada o caminho de culpa acertava o
+  sentido 40–62% das vezes; com k = 8 ainda se perde (cos ≈ 0). Com k ≥ 16, o ajuste dos escolhidos
+  concorda 0,75–0,97 com o gradiente.
+- **Corrigir menos neurônios foi melhor que corrigir todos.** k = 16 terminou em 47,0% e ainda
+  subia na época 50, sem a queda das outras versões; corrigir todos parou em 41–43%.
+- **Em rede larga o custo cai abaixo do backprop.** Na rede 8× mais larga, k = 8 a 32 custa
+  ~2,5× menos que um passo de backprop. Na rede pequena, o custo fixo de cada operação domina e
+  as versões ficam 1,4–1,8× mais lentas.
+- **Ainda falta acurácia.** Mesmo com tudo, a regra fica em ~47% contra 58% do backprop com Adam.
+  A versão com todos os neurônios concorda 0,97 com o gradiente e mesmo assim para em 43%, então
+  o limite restante é o otimizador (SGD com passo normalizado contra Adam), não o sentido.
+
 ### Próximo passo em discussão
 
-Repetir as versões com um passo que decai (ou com Adam, como as outras regras), para comparar a
-seleção sem o ruído do passo fixo. Depois, rodar com 3 seeds a melhor versão.
+Trocar o passo normalizado por Adam (ou momento) só nas linhas escolhidas, e treinar uma rede
+larga (256-512-1024) com k = 16 a 32 contra o backprop, medindo acurácia e tempo total.
 
 ## Hipótese
 
