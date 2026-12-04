@@ -339,12 +339,31 @@ justo: backprop com o mesmo esquema (ganho e limiar por neurônio, mesmo passo d
   regularize. Isso precisa ser medido (acurácia de treino) antes de virar afirmação.
 - Continua sendo 1 seed.
 
+**3 seeds e acurácia de treino (rede larga, escuta 1/8, densa por solo, passo decaindo, 20 épocas).**
+Treino medido em 10 mil imagens do conjunto de treino.
+
+| Versão | Teste (média ± desvio) | Por seed | Treino | s/época |
+|---|---|---|---|---|
+| **Satélites** | **68,3 ± 0,2%** | 68,2 / 68,1 / 68,5 | 99,1% | ~49 |
+| Controle: backprop com ganho e limiar (lr 1e-2), passo decaindo | 61,4 ± 0,8% | 61,5 / 60,6 / 62,1 | 80,7% | ~70 |
+| Backprop simples, passo decaindo (seed 0) | 60,8% | — | 88,5% | 70,9 |
+| Controle com lr 1e-3 para ganho e limiar (seed 0) | 61,2% | — | 86,8% | 71,3 |
+
+- **A vantagem se repete nas 3 seeds:** 6,9 pontos, bem acima da variação entre seeds.
+- **Não é controle mal ajustado:** o backprop fica em ~61% com ou sem ganho e limiar, e com passo
+  1e-2 ou 1e-3 para eles.
+- **Não é regularização:** os satélites decoram mais o treino (99% contra 81–88%) e mesmo assim
+  generalizam melhor. Eles aprendem mais nas mesmas 20 épocas.
+- Ainda não se sabe de onde vem o ganho: da volta esparsa em blocos, da oscilação ou dos
+  satélites. Ablação necessária: backprop com volta exata mas esparsa em blocos (1/8); satélites com
+  volta linear (sem seno e cosseno); escuta toda contra 1/8.
+
 ### Próximo passo em discussão
 
 Os satélites são a parte mais nova até aqui: retorno separado, aprendido por sincronia, que pode
 ser esparso. Na rede larga, com escuta 1/8, densa por solo e passo decaindo, chega a 68,2% contra
-61,5% do backprop com o mesmo esquema, 30% mais rápido e com 10% menos memória. Falta: 3 seeds,
-medir a acurácia de treino (é regularização?) e os baselines do `docs/antes-do-paper.md`.
+61,4 ± 0,8% do backprop com o mesmo esquema (3 seeds: 68,3 ± 0,2%), 30% mais rápido e com 10% menos
+memória. Falta a ablação (de onde vem o ganho), os baselines do `docs/antes-do-paper.md` e escala.
 
 ## Hipótese
 

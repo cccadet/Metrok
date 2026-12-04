@@ -14,8 +14,10 @@
 
 1. **Acurácia na rede larga:** ~~hoje fica em ~40% contra 56% do backprop~~. Atualização: com a
    escuta da densa por solo e passo decaindo, 68,2% contra 61,5% do backprop com o mesmo esquema
-   (1 seed). Falta entender o porquê (regularização?) e confirmar com seeds.
-2. **Seeds:** tudo até aqui é 1 seed. Precisa de 3 ou mais, com média ± desvio.
+   (1 seed). Com 3 seeds: 68,3 ± 0,2% contra 61,4 ± 0,8%. Não é regularização (os satélites chegam
+   a 99% no treino, o backprop a 81–88%). Falta a ablação: o ganho vem da volta esparsa em blocos,
+   da oscilação ou dos satélites?
+2. **Seeds:** feito na rede larga (3 seeds). Falta nas outras tabelas que entrarem no texto.
 3. **Comparações justas** (o controle de ganho e limiar mostrou como é fácil enganar a si mesmo):
    - baselines: feedback alignment, espelho de pesos (Akrout 2019), DFA e backprop, todos com os
      mesmos parâmetros por neurônio;
