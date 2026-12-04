@@ -41,3 +41,32 @@
 
 Tem um núcleo que pode virar paper. O que decide é a rede larga atingir acurácia perto da do
 backprop sem perder a vantagem de custo, com 3 seeds e bons controles.
+
+## Busca de literatura (2026-12-04): volta esparsa em blocos
+
+A ablação mostrou que o ganho vem da volta esparsa em blocos (cada neurônio recebe o erro só de 1/8
+da camada de cima), não da oscilação. A busca não achou nenhum trabalho com volta fixa em blocos
+ganhando do backprop exato. Os mais próximos:
+
+- **meProp** (Sun et al., 2017): backprop só nos k maiores componentes do gradiente; relata acurácia
+  igual ou um pouco maior. A esparsidade é dinâmica (top-k), não em blocos fixos.
+- **ssProp** (2024, arXiv 2408.12561): mantém o gradiente só nos top-K canais de saída na volta e
+  argumenta que isso reduz o sobreajuste. É afirmação dos autores, sem controle direto contra o
+  gradiente exato. Mais próximo do nosso achado; precisa ser lido com cuidado.
+- **Stochastic backprop / gradient dropout** (Fang et al., NeurIPS 2022): máscaras na volta, com
+  ganhos pequenos (0,5–1,7 pontos) de uma máscara sobre outra, não sobre o backprop exato.
+- **DFA esparso** (Crafton et al., 2019, arXiv 1903.02083): retorno aleatório fixo e esparso; empata
+  com o DFA denso, não ganha do backprop.
+- **Deep Learning without Weight Symmetry** (2024, arXiv 2405.20594): retorno esparso degrada FA e
+  DFA; testado só no MNIST.
+- **Dendritos segregados** (Guerguiev et al., 2017, arXiv 1610.00161): retorno com 20% dos pesos
+  funciona se reescalado.
+- **SAL** (2026, arXiv 2601.21561): sem backprop, com esparsificação; relata ganho sobre o baseline
+  em 9 de 10 bases, com explicação cautelosa (a esparsidade ajudaria a generalizar).
+- **Espelho de pesos** (Akrout et al., 2019): aprender o retorno por ruído e correlação, o parente
+  mais próximo dos satélites.
+
+Leitura: a ideia geral "volta esparsa pode ajudar a generalizar" tem precedentes (meProp, ssProp,
+SAL), mas não achei a forma específica (blocos fixos de canais, retorno aprendido sem copiar pesos,
+6–7 pontos acima do backprop exato e 30% mais barato). A busca não é exaustiva: antes de escrever,
+ler ssProp, meProp e SAL por inteiro e comparar contra eles no mesmo cenário.
