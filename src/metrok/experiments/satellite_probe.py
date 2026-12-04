@@ -90,6 +90,7 @@ class Satellites:
     ):
         self.model, self.feedback, self.lam, self.sigma = model, feedback, lam, sigma
         self.mix, self.impl = mix, impl
+        self.dense_listen, self.solo_n, self.solo_pos = "noise", 2048, 0
         self.B, self.mask, self.G = {}, {}, {}
         # escuta lateral (mesma camada): quem costuma estar em fase com o central, por canal
         self.L = [
@@ -191,6 +192,9 @@ class Satellites:
             return
         m = self.model
         for h, B in self.B.items():
+            layer = m.layers[h]
+            if isinstance(layer, torch.nn.Linear) and self.dense_listen != "noise":
+                continue  # a densa escuta por solo/oracle a cada lote (sat_step)
             a = cache.acts[h]
             xi = torch.randn(a.shape, generator=g, device=a.device) * self.sigma
             dz = m.forward_nobias(h, xi)  # resposta dos de cima à oscilação do central
@@ -204,6 +208,24 @@ class Satellites:
             if self.mask[h] is not None:
                 corr = corr * self.mask[h]
             B.mul_(1 - self.lam).add_(corr, alpha=self.lam)
+
+    @torch.no_grad()
+    def listen_dense(self, h, B, layer):
+        """Escuta da camada densa.
+
+        oracle: B = W (teste: mostra quanto a escuta perfeita ajudaria; não é o mecanismo).
+        solo: a cada sincronia, `solo_n` centrais oscilam um de cada vez (os próximos na fila,
+        em ciclo) e os satélites gravam a resposta exata dos de cima. A resposta de cima ao
+        central j oscilando sozinho com amplitude σ é σ·W[:, j], e é isso que se lê aqui."""
+        w = layer.weight
+        if self.dense_listen == "oracle":
+            B.copy_(w * self.mask[h])
+            return
+        d = w.shape[1]
+        idx = (self.solo_pos + torch.arange(self.solo_n, device=w.device)) % d
+        self.solo_pos = (self.solo_pos + self.solo_n) % d
+        resp = w.index_select(1, idx)  # resposta de cima a cada central oscilando sozinho / σ
+        B[:, idx] = resp * self.mask[h][:, idx]
 
     def alignment(self) -> list[float]:
         out = []
@@ -219,6 +241,10 @@ def sat_step(model, sat, x, y, args, st, consolidate, sync, g):
     cache = model.forward_cache(x)
     if sync:
         sat.sync(cache, g)
+    if sat.dense_listen != "noise":
+        for h, B in sat.B.items():
+            if isinstance(model.layers[h], torch.nn.Linear):
+                sat.listen_dense(h, B, model.layers[h])
     sig = sat.deltas(cache, y, args.span, args.beta, args.K)
     if sat.mix == "4sat":
         sig = sat.mixed(cache, sig)
@@ -260,6 +286,7 @@ def run(args, frac, feedback, device):
         groups=args.groups,
         impl=args.impl,
     )
+    sat.dense_listen, sat.solo_n = args.dense_listen, args.solo_n
     sizes = [layer.weight.shape[0] for layer in model.layers]
     st = {
         "adam_b": VecAdam(sizes, device),
@@ -271,6 +298,8 @@ def run(args, frac, feedback, device):
         tag += ", 4 (cima, 2 laterais, baixo)"
     if args.groups > 1:
         tag = f"satélites {feedback}, escuta em {args.groups} grupos (1/{args.groups})"
+    if args.dense_listen != "noise":
+        tag += f", densa: {args.dense_listen}"
     out, step = [], 0
     for ep in range(args.epochs):
         torch.cuda.synchronize(device)
@@ -299,6 +328,10 @@ def main():
     p.add_argument("--listen", type=float, nargs="+", default=[1.0, 0.5, 0.25])
     p.add_argument("--feedback", nargs="+", default=["sync"], choices=["sync", "fixed"])
     p.add_argument("--groups", type=int, default=1, help="escuta esparsa real: G grupos")
+    p.add_argument("--dense-listen", default="noise", choices=["noise", "solo", "oracle"])
+    p.add_argument(
+        "--solo-n", type=int, default=2048, help="centrais que oscilam sozinhos por lote"
+    )
     p.add_argument(
         "--impl", default="split", choices=["split", "grouped"], help="como rodar os grupos"
     )
