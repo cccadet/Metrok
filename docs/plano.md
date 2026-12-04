@@ -320,13 +320,31 @@ Rede larga, escuta 1/8, densa por solo, 20 épocas, 1 seed: **pico 53,7% (época
 muito entre épocas (47–54% da 5ª em diante); o passo dos ganhos e limiares (lr 1e-2) provavelmente
 está grande demais para a rede larga.
 
+**Estabilizar: passo que decai.** Rede larga, escuta 1/8, densa por solo, 20 épocas, 1 seed. Controle
+justo: backprop com o mesmo esquema (ganho e limiar por neurônio, mesmo passo decaindo em cosseno).
+
+| Versão | Pico (época) | Final (20) | s/época |
+|---|---|---|---|
+| Backprop simples (Adam 1e-3 fixo) | 55,8% (20) | 55,8% | ~70 |
+| **Controle: backprop com ganho e limiar, passo decaindo** | 62,6% (13) | **61,5%** | 71,4 |
+| Satélites, lr neurônio 1e-2 fixo | 53,7% (17) | 46,1% | 49,5 |
+| Satélites, lr neurônio 1e-3 fixo | 57,2% (17) | 49,0% | 49,8 |
+| **Satélites, lr neurônio 1e-2 decaindo** | **68,3% (19)** | **68,2%** | **49,8** |
+
+- O passo que decai acaba com a oscilação: a curva sobe sem cair até a época 20.
+- **Contra o controle justo, os satélites ganham 6,7 pontos (68,2% contra 61,5%) e são 30% mais
+  rápidos por época.** É a primeira vez que a regra passa o backprop com o mesmo esquema.
+- Ainda não sei por quê. O controle chega ao pico na época 13 e para, e sem aumento de dados o
+  CIFAR-10 sobreajusta muito; a hipótese mais provável é que a volta aproximada (escuta 1/8)
+  regularize. Isso precisa ser medido (acurácia de treino) antes de virar afirmação.
+- Continua sendo 1 seed.
+
 ### Próximo passo em discussão
 
 Os satélites são a parte mais nova até aqui: retorno separado, aprendido por sincronia, que pode
-ser esparso, e na rede larga já roda mais rápido e com menos memória que o backprop. Com a escuta
-da densa por solo, a rede larga chega a 53,7% de pico (backprop 55,8%), mas oscila. Falta:
-estabilizar (passo menor ou decaindo para ganho e limiar) e confirmar com 3 seeds. Ver
-`docs/antes-do-paper.md`.
+ser esparso. Na rede larga, com escuta 1/8, densa por solo e passo decaindo, chega a 68,2% contra
+61,5% do backprop com o mesmo esquema, 30% mais rápido e com 10% menos memória. Falta: 3 seeds,
+medir a acurácia de treino (é regularização?) e os baselines do `docs/antes-do-paper.md`.
 
 ## Hipótese
 

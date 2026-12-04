@@ -12,8 +12,9 @@
 
 ## O que falta para ser convincente
 
-1. **Acurácia na rede larga:** hoje fica em ~40% contra 56% do backprop. Precisa chegar perto. Um
-   método mais rápido que aprende pior não convence revisor nenhum.
+1. **Acurácia na rede larga:** ~~hoje fica em ~40% contra 56% do backprop~~. Atualização: com a
+   escuta da densa por solo e passo decaindo, 68,2% contra 61,5% do backprop com o mesmo esquema
+   (1 seed). Falta entender o porquê (regularização?) e confirmar com seeds.
 2. **Seeds:** tudo até aqui é 1 seed. Precisa de 3 ou mais, com média ± desvio.
 3. **Comparações justas** (o controle de ganho e limiar mostrou como é fácil enganar a si mesmo):
    - baselines: feedback alignment, espelho de pesos (Akrout 2019), DFA e backprop, todos com os
