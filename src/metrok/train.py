@@ -1,0 +1,108 @@
+"""Loop de treino compartilhado por todas as regras."""
+
+import time
+from dataclasses import dataclass, field
+
+import torch
+from torch import nn
+
+from metrok.data.toy import Split, batches
+from metrok.metrics import accuracy, gradient_alignment
+from metrok.rules.base import LearningRule
+from metrok.seeding import STREAM_DATA, make_generator
+
+
+@dataclass
+class TrainConfig:
+    epochs: int
+    batch_size: int
+    lr: float
+    optimizer: str = "adam"
+    align_every: int = 0  # 0 = nunca
+    log_every: int = 1
+
+
+@dataclass
+class TrainResult:
+    history: list[dict] = field(default_factory=list)
+
+    @property
+    def final(self) -> dict:
+        return self.history[-1] if self.history else {}
+
+    def best(self, key: str) -> float:
+        return max(h[key] for h in self.history if key in h)
+
+
+def make_optimizer(name: str, params, lr: float) -> torch.optim.Optimizer:
+    if name == "adam":
+        return torch.optim.Adam(params, lr=lr)
+    if name == "sgd":
+        return torch.optim.SGD(params, lr=lr)
+    if name == "momentum":
+        return torch.optim.SGD(params, lr=lr, momentum=0.9)
+    raise ValueError(name)
+
+
+def train(
+    model: nn.Module,
+    rule: LearningRule,
+    train_split: Split,
+    test_split: Split,
+    cfg: TrainConfig,
+    seed: int,
+    device: torch.device,
+    log_fn=None,
+) -> TrainResult:
+    """`log_fn(metrics: dict, step: int)` é chamado a cada `log_every` épocas."""
+    model.to(device)
+    rule.setup(model, seed, device)
+    opt = make_optimizer(cfg.optimizer, model.parameters(), cfg.lr)
+    data_gen = make_generator(seed, STREAM_DATA)
+    train_split, test_split = train_split.to(device), test_split.to(device)
+    align_batch = (train_split.x[: cfg.batch_size], train_split.y[: cfg.batch_size])
+    cuda = device.type == "cuda"
+    result = TrainResult()
+
+    for epoch in range(1, cfg.epochs + 1):
+        if cuda:
+            torch.cuda.synchronize()
+            torch.cuda.reset_peak_memory_stats(device)
+        t0 = time.perf_counter()
+        loss_sum = correct = count = 0.0
+        extras_sum: dict[str, float] = {}
+        n_steps = 0
+        model.train()
+        for x, y in batches(train_split, cfg.batch_size, data_gen):
+            opt.zero_grad(set_to_none=True)
+            stats = rule.compute_grads(model, x, y)
+            opt.step()
+            loss_sum += stats.loss.item() * len(y)
+            correct += (stats.logits.argmax(1) == y).sum().item()
+            count += len(y)
+            for k, v in stats.extras.items():
+                extras_sum[k] = extras_sum.get(k, 0.0) + v.item()
+            n_steps += 1
+        if cuda:
+            torch.cuda.synchronize()
+        epoch_time = time.perf_counter() - t0
+
+        if epoch % cfg.log_every and epoch != cfg.epochs:
+            continue
+        model.eval()
+        m = {
+            "epoch": epoch,
+            "train_loss": loss_sum / count,
+            "train_acc": correct / count,
+            "test_acc": accuracy(model, test_split.x, test_split.y),
+            "epoch_time_s": epoch_time,
+        }
+        if cuda:
+            m["peak_mem_mb"] = torch.cuda.max_memory_allocated(device) / 2**20
+        m.update({k: v / n_steps for k, v in extras_sum.items()})
+        if cfg.align_every and (epoch % cfg.align_every == 0 or epoch == cfg.epochs):
+            m.update(gradient_alignment(model, rule, *align_batch))
+        result.history.append(m)
+        if log_fn is not None:
+            log_fn(m, epoch)
+    return result
