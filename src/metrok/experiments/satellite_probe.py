@@ -1,0 +1,210 @@
+"""Satélites: o caminho de volta separado do de ida.
+
+Cada neurônio central (canal) faz o cálculo. Ao lado dele há S satélites que não entram no
+cálculo: cada um escuta a oscilação de uma parte dos neurônios da camada de cima, por pesos de
+escuta B próprios (não os pesos W de ida), e empurra o central por proximidade. O central se move
+pela média dos satélites × f'(z) (local) e, como na conjectura 1 (tuning_probe), muda só ganho e
+limiar a cada lote; as conexões W são consolidadas a cada N lotes.
+
+Como os satélites aprendem de quem escutar (sincronia): a cada M lotes o central oscila (um
+pequeno ruído ξ na sua ativação) e o satélite reforça a escuta dos neurônios de cima que
+respondem em fase: B ← (1 − λ)·B + λ·⟨Δz_cima ⊗ ξ⟩/σ². A média dessa correlação é W, então B
+tende aos pesos de ida sem copiá-los.
+
+`--listen f`: fração dos neurônios de cima que cada central escuta (somando seus S satélites).
+`--feedback fixed`: B aleatório e fixo (controle, como o DFA mas só entre vizinhos).
+
+    uv run python -m metrok.experiments.satellite_probe --listen 1 0.5 0.25
+"""
+
+import argparse
+import math
+import time
+
+import torch
+import torch.nn.functional as F
+from torch.nn import grad as nn_grad
+
+from metrok.data.toy import batches
+from metrok.experiments.noise_probe import _phase_diff, _phase_drive, build, neuron_mean
+from metrok.experiments.tuning_probe import VecAdam, shape_like
+from metrok.metrics import accuracy
+from metrok.seeding import STREAM_DATA, load_shared_init, make_generator, seed_everything
+
+STREAM_SAT = 5_000
+
+
+def listen_mask(w: torch.Tensor, frac: float, g: torch.Generator) -> torch.Tensor:
+    """Máscara (C_cima, C_baixo, 1, 1 | ): cada central escuta uma fração dos de cima."""
+    c_up, c_low = w.shape[0], w.shape[1]
+    keep = torch.rand(c_up, c_low, generator=g, device=w.device) < frac
+    return keep.to(w.dtype).view(c_up, c_low, *[1] * (w.dim() - 2))
+
+
+class Satellites:
+    def __init__(self, model, frac, feedback, g, lam=0.1, sigma=0.05):
+        self.model, self.feedback, self.lam, self.sigma = model, feedback, lam, sigma
+        self.B, self.mask = {}, {}
+        for h in range(1, len(model.layers)):  # pesos de escuta da camada h-1 para a h
+            w = model.layers[h].weight
+            if w.dim() == 2 and model.layers[h - 1].weight.dim() == 4:
+                # densa depois de conv: a escuta é por canal, repetida no espaço
+                c_low = model.layers[h - 1].weight.shape[0]
+                m = listen_mask(w.new_empty(w.shape[0], c_low), frac, g)
+                m = m.repeat_interleave(w.shape[1] // c_low, 1)
+            else:
+                m = listen_mask(w, frac, g)
+            self.mask[h] = m
+            scale = w.std().item()
+            self.B[h] = (torch.randn(w.shape, generator=g, device=w.device) * scale) * m
+
+    def deltas(self, cache, y, span, beta, K):
+        """A dissonância desce pelos satélites (pesos B), não por W."""
+        m = self.model
+        n = len(m.layers)
+        p = cache.logits.softmax(1)
+        th_out = span * math.pi * (1 - p)
+        target = span * math.pi * (1 - F.one_hot(y, p.shape[1]).to(p.dtype))
+        out = [None] * n
+        out[-1] = beta * (target - th_out)
+        th_up, d_up = th_out, out[-1]
+        for h in range(n - 1, 0, -1):
+            a = cache.acts[h]
+            diff = _phase_diff(th_up, d_up)
+            shape2 = torch.Size((2 * a.shape[0], *a.shape[1:]))
+            t = m.transpose(h, diff, shape2, weight=self.B[h])
+            th, d_th = _phase_drive(a, t, span, K)
+            d_th = d_th * m.derivative(h, cache)
+            out[h - 1] = d_th
+            th_up, d_up = th, d_th
+        return out
+
+    @torch.no_grad()
+    def sync(self, cache, g):
+        """O central oscila; o satélite aprende quem responde em fase."""
+        if self.feedback != "sync":
+            return
+        m = self.model
+        for h, B in self.B.items():
+            a = cache.acts[h]
+            xi = torch.randn(a.shape, generator=g, device=a.device) * self.sigma
+            dz = m.forward_nobias(h, xi)  # resposta dos de cima à oscilação do central
+            layer = m.layers[h]
+            n = a.shape[0]
+            if isinstance(layer, torch.nn.Linear):
+                corr = dz.T @ m._input_for(layer, xi) / n
+            else:
+                corr = (
+                    nn_grad.conv2d_weight(xi, layer.weight.shape, dz, layer.stride, layer.padding)
+                    / n
+                )
+            corr = corr / self.sigma**2
+            B.mul_(1 - self.lam).add_(corr * self.mask[h], alpha=self.lam)
+
+    def alignment(self) -> list[float]:
+        return [
+            F.cosine_similarity(
+                (self.model.layers[h].weight * self.mask[h]).flatten(), B.flatten(), 0
+            ).item()
+            for h, B in sorted(self.B.items())
+        ]
+
+
+@torch.no_grad()
+def sat_step(model, sat, x, y, args, st, consolidate, sync, g):
+    cache = model.forward_cache(x)
+    if sync:
+        sat.sync(cache, g)
+    sig = sat.deltas(cache, y, args.span, args.beta, args.K)
+    layers = model.layers
+    g_b = [neuron_mean(s) for s in sig]
+    g_g = [
+        neuron_mean(s * (z - shape_like(layer.bias, z)))
+        for s, z, layer in zip(sig, cache.zs, layers)
+    ]
+    d_b = st["adam_b"].directions(g_b)
+    d_g = st["adam_g"].directions(g_g)
+    if consolidate:
+        for li, s in enumerate(sig):
+            model.set_param_grads(li, cache.acts[li], s)
+            layers[li].bias.grad = None
+        st["opt_w"].step()
+        st["opt_w"].zero_grad(set_to_none=True)
+    for layer, db, dg in zip(layers, d_b, d_g):
+        layer.bias -= args.lr_neuron * db
+        layer.weight *= (1 - args.lr_neuron * dg).view(-1, *[1] * (layer.weight.dim() - 1))
+
+
+def run(args, frac, feedback, device):
+    seed_everything(args.seed)
+    model, arch, data = build(args.task, tuple(args.channels))
+    load_shared_init(model, arch, args.seed)
+    model.to(device)
+    train, test = data.train.to(device), data.test.to(device)
+    g_data = make_generator(args.seed, STREAM_DATA)
+    g = make_generator(args.seed, STREAM_SAT, device)
+    sat = Satellites(model, frac, feedback, g, lam=args.lam, sigma=args.sigma)
+    sizes = [layer.weight.shape[0] for layer in model.layers]
+    st = {
+        "adam_b": VecAdam(sizes, device),
+        "adam_g": VecAdam(sizes, device),
+        "opt_w": torch.optim.Adam([layer.weight for layer in model.layers], args.lr),
+    }
+    tag = f"satélites {feedback}, escuta {frac:g}, pesos a cada {args.consolidate}"
+    out, step = [], 0
+    for ep in range(args.epochs):
+        torch.cuda.synchronize(device)
+        t0 = time.perf_counter()
+        for x, y in batches(train, args.batch_size, g_data):
+            cons = args.consolidate > 0 and step % args.consolidate == 0
+            sync = step % args.sync_every == 0
+            sat_step(model, sat, x, y, args, st, cons, sync, g)
+            step += 1
+        torch.cuda.synchronize(device)
+        dt = time.perf_counter() - t0
+        acc = accuracy(model, test)
+        out.append((acc, dt))
+        al = " ".join(f"{c:.2f}" for c in sat.alignment())
+        print(
+            f"  [{tag}] época {ep + 1}: teste {100 * acc:.2f}%  {dt:.2f} s/época  cos(B, W) {al}",
+            flush=True,
+        )
+    return tag, out
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
+    p.add_argument("--task", default="cifar10", choices=["cifar10", "mnist"])
+    p.add_argument("--channels", type=int, nargs="+", default=[32, 64, 128])
+    p.add_argument("--listen", type=float, nargs="+", default=[1.0, 0.5, 0.25])
+    p.add_argument("--feedback", nargs="+", default=["sync"], choices=["sync", "fixed"])
+    p.add_argument("--consolidate", type=int, default=10, help="pesos a cada N lotes; 0 = nunca")
+    p.add_argument("--sync-every", type=int, default=10, help="satélites aprendem a cada M lotes")
+    p.add_argument("--lam", type=float, default=0.1)
+    p.add_argument("--sigma", type=float, default=0.05)
+    p.add_argument("--lr", type=float, default=1e-3)
+    p.add_argument("--lr-neuron", type=float, default=1e-2)
+    p.add_argument("--span", type=float, default=0.1)
+    p.add_argument("--beta", type=float, default=0.5)
+    p.add_argument("--K", type=float, default=1.0)
+    p.add_argument("--epochs", type=int, default=20)
+    p.add_argument("--batch-size", type=int, default=128)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--device", default="cuda")
+    a = p.parse_args()
+    dev = torch.device(a.device)
+    summary = [run(a, f, fb, dev) for fb in a.feedback for f in a.listen]
+    print(
+        "\nversão                                                  pico (época)   final   s/época"
+    )
+    for tag, res in summary:
+        accs = [r[0] for r in res]
+        best = max(range(len(accs)), key=accs.__getitem__)
+        t = sum(r[1] for r in res[1:]) / max(1, len(res) - 1)
+        print(
+            f"{tag:<55} {100 * accs[best]:6.2f}% ({best + 1:>2})  {100 * accs[-1]:6.2f}%  {t:6.2f}"
+        )
+
+
+if __name__ == "__main__":
+    main()

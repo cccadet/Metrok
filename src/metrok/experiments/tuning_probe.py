@@ -69,6 +69,27 @@ def tune_step(model, x, y, args, st, consolidate: bool):
         layer.weight *= (1 - args.lr_neuron * dg).view(-1, *[1] * (layer.weight.dim() - 1))
 
 
+def bp_tuned_step(model, x, y, args, st):
+    """Controle: o mesmo esquema (ganho e limiar com Adam próprio, pesos com Adam a cada lote),
+    mas com o gradiente exato do backprop no lugar da dissonância."""
+    layers = model.layers
+    for layer in layers:
+        layer.weight.grad = layer.bias.grad = None
+    F.cross_entropy(model(x), y).backward()
+    with torch.no_grad():
+        g_b = [layer.bias.grad for layer in layers]
+        g_g = [(layer.weight.grad * layer.weight).flatten(1).sum(1) for layer in layers]
+        d_b = st["adam_b"].directions(g_b)
+        d_g = st["adam_g"].directions(g_g)
+        for layer in layers:
+            layer.bias.grad = None
+        st["opt_w"].step()
+        st["opt_w"].zero_grad(set_to_none=True)
+        for layer, db, dg in zip(layers, d_b, d_g):
+            layer.bias -= args.lr_neuron * db
+            layer.weight *= (1 - args.lr_neuron * dg).view(-1, *[1] * (layer.weight.dim() - 1))
+
+
 def run(args, n_cons, device):
     seed_everything(args.seed)
     model, arch, data = build(args.task, tuple(args.channels))
@@ -80,7 +101,10 @@ def run(args, n_cons, device):
         tag = "backprop"
         opt = torch.optim.Adam(model.parameters(), args.lr)
     else:
+        opt = None
         tag = f"afinação, pesos a cada {n_cons} lotes" if n_cons else "afinação, pesos fixos"
+        if n_cons < 0:
+            tag = "backprop com ganho e limiar (controle)"
         sizes = [layer.weight.shape[0] for layer in model.layers]
         st = {
             "adam_b": VecAdam(sizes, device),
@@ -92,10 +116,12 @@ def run(args, n_cons, device):
         torch.cuda.synchronize(device)
         t0 = time.perf_counter()
         for x, y in batches(train, args.batch_size, g_data):
-            if n_cons is None:
+            if opt is not None:
                 opt.zero_grad(set_to_none=True)
                 F.cross_entropy(model(x), y).backward()
                 opt.step()
+            elif n_cons < 0:
+                bp_tuned_step(model, x, y, args, st)
             else:
                 cons = n_cons > 0 and step % n_cons == 0
                 tune_step(model, x, y, args, st, cons)
@@ -113,7 +139,11 @@ def main():
     p.add_argument("--task", default="cifar10", choices=["cifar10", "mnist"])
     p.add_argument("--channels", type=int, nargs="+", default=[32, 64, 128])
     p.add_argument(
-        "--consolidate", type=int, nargs="+", default=[0, 100, 10, 1], help="N; 0 = nunca"
+        "--consolidate",
+        type=int,
+        nargs="+",
+        default=[0, 100, 10, 1],
+        help="N; 0 = nunca; -1 = controle: backprop com ganho e limiar",
     )
     p.add_argument("--backprop", action="store_true", help="roda também o backprop (Adam)")
     p.add_argument("--lr", type=float, default=1e-3, help="Adam dos pesos (e do backprop)")

@@ -188,11 +188,61 @@ fator.
   na rede pequena e 6% na larga (1,5% na 3ª). Para aprender no mesmo ritmo, k teria que crescer com
   a largura, e aí o custo volta a crescer junto.
 
+### Conjectura 1: afinar o neurônio, não as conexões (`experiments/tuning_probe.py`)
+
+Cada neurônio tem ganho e limiar próprios (Adam lr 1e-2). A cada lote a dissonância desce uma vez
+(com f'(z)) e só ganho e limiar mudam; as conexões são consolidadas a cada N lotes (Adam lr 1e-3).
+CIFAR-10, rede pequena, 20 épocas, 1 seed.
+
+| Versão | Pico (época) | Final (20) | s/época |
+|---|---|---|---|
+| Backprop (Adam) | 58,0% (16) | 57,6% | 1,72 |
+| **Controle: backprop com ganho e limiar (mesmo esquema)** | **64,0% (16)** | **63,6%** | 1,88 |
+| Afinação, conexões fixas | 33,6% (13) | 32,7% | 2,36 |
+| Afinação, conexões a cada 100 lotes | 47,6% (18) | 47,0% | 2,46 |
+| Afinação, conexões a cada 10 lotes | 44,3% (16) | 21,6% (instável) | 2,54 |
+| Afinação, conexões a cada lote | 63,7% (16) | 62,4% | 3,27 |
+
+- Só afinar os neurônios não basta: com as conexões fixas a rede para em 33%.
+- Consolidar as conexões raramente não funciona: a cada 100 lotes dá 47%, a cada 10 fica instável.
+- A afinação com conexões a cada lote passa o backprop simples (62,4% contra 57,6%), **mas o
+  controle mostra que o ganho vem dos parâmetros de ganho e limiar, não da dissonância**: o backprop
+  com o mesmo esquema chega a 63,6%, mais rápido (1,88 contra 3,27 s/época).
+- Na rede pequena a passada de dissonância custa mais que o ajuste dos neurônios, então afinar só
+  os neurônios não economiza tempo.
+
+### Satélites: o caminho de volta separado do de ida (`experiments/satellite_probe.py`)
+
+Ideia do usuário: um neurônio central faz o cálculo; satélites ao lado dele não entram no
+cálculo, escutam a oscilação dos neurônios de cima por pesos próprios (B) e empurram o central por
+proximidade. Os satélites aprendem de quem escutar por sincronia: a cada 10 lotes o central oscila
+(ruído ξ) e o satélite reforça a escuta de quem responde em fase (B ← 0,9·B + 0,1·⟨Δz ⊗ ξ⟩/σ²).
+Mais próximo na literatura: neurônios com dendrito separado para o retorno (Guerguiev et al. 2017,
+Sacramento et al. 2018) e o espelho de pesos (Akrout et al. 2019). Mesmo esquema da conjectura 1,
+conexões a cada lote, 20 épocas.
+
+| Satélites | Escuta (fração dos de cima) | Pico (época) | Final (20) | cos(B, W) por camada, época 20 |
+|---|---|---|---|---|
+| Aprendem por sincronia | 100% | 60,4% (20) | 60,4% | 1,00 / 0,99 / 0,47 |
+| Aprendem por sincronia | 50% | 59,8% (17) | 58,5% | 1,00 / 0,99 / 0,51 |
+| Aprendem por sincronia | 25% | 58,6% (20) | 58,6% | 1,00 / 0,99 / 0,57 |
+| Fixos, aleatórios (controle) | 100% | 50,8% (6) | 48,1% | 0,02 / 0,04 / 0,15 |
+
+- **Funciona sem o retorno copiar os pesos de ida.** Os satélites aprendem a escuta só pela
+  sincronia e chegam a 60,4%, acima do backprop simples (57,6%) e 3 pontos abaixo do controle com o
+  mesmo esquema e os pesos exatos (63,6%).
+- **Escutar um quarto dos neurônios de cima custa pouco:** 58,6%. A escuta pode ser esparsa.
+- Satélites fixos (sem sincronia) param em 48%: a sincronia é o que faz o retorno funcionar.
+- Nas convoluções a escuta aprendida bate com os pesos de ida (cos 0,99–1,00); na camada densa da
+  saída fica em 0,5 (8.192 entradas por neurônio, aprende mais devagar).
+- Tempo: 3,2–3,3 s/época contra 1,7–1,9 do backprop. A escuta esparsa ainda roda como densa com
+  máscara; a economia só aparece com operações esparsas de verdade.
+
 ### Próximo passo em discussão
 
-Na rede larga, compensar os poucos neurônios por passo (k proporcional à largura, ou passo maior
-para quem é escolhido raramente) e ver se o tempo total até a mesma acurácia fica abaixo do
-backprop. Confirmar o resultado da rede pequena com 3 seeds.
+Os satélites são a parte mais nova até aqui: retorno separado, aprendido por sincronia, que pode
+ser esparso. Falta mostrar que a escuta esparsa economiza tempo de verdade (operações esparsas ou
+satélites que escutam só vizinhos no espaço) e confirmar com 3 seeds.
 
 ## Hipótese
 
