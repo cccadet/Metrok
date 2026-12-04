@@ -13,7 +13,11 @@ Por lote:
 O tamanho e o sinal do ajuste são aleatórios: a dissonância só diz ONDE mexer.
 Controles: `random` (neurônio ao acaso) e `backprop` (referência de acurácia e de tempo).
 
+`spread` e `source`: sem ruído e sem teste. Correção única na rede toda, dirigida pela
+dissonância (Δθ × atividade de entrada) e pesada por neurônio (ver neuron_weights).
+
     uv run python -m metrok.experiments.noise_probe --task cifar10 --select backprop dissonance random
+    uv run python -m metrok.experiments.noise_probe --select spread --power 2 --span 0.1 --lr 1e-2
 """
 
 import argparse
@@ -32,6 +36,7 @@ from metrok.models.mlp import MLP
 from metrok.seeding import STREAM_DATA, load_shared_init, make_generator, seed_everything
 
 STREAM_NOISE = 4_000
+DIRECTED = ("spread", "source")
 
 
 def build(task: str):
@@ -46,28 +51,138 @@ def neuron_reduce(t: torch.Tensor) -> torch.Tensor:
     return t.mean((0, 2, 3)) if t.dim() == 4 else t.mean(0)
 
 
+@torch.compile(dynamic=False)
+def _phase_diff(th: torch.Tensor, d: torch.Tensor) -> torch.Tensor:
+    """[sin(θ+δ) − sin θ ; cos(θ+δ) − cos θ] empilhados no lote, numa só passada de memória."""
+    mid, s2 = th + d / 2, 2 * (d / 2).sin()
+    return torch.cat([mid.cos() * s2, -mid.sin() * s2])
+
+
+@torch.compile(dynamic=False)
+def _phase_drive(a: torch.Tensor, t: torch.Tensor, span: float, K: float):
+    """Fase da camada e o passo de Kuramoto vindo de cima (t = Wᵀ·diff)."""
+    th = span * math.pi * (1 - a) / 2
+    t_sin, t_cos = t.chunk(2)
+    return th, K * (th.cos() * t_sin - th.sin() * t_cos)
+
+
 @torch.no_grad()
-def dissonance(model, cache, y, span: float, beta: float, K: float) -> list[torch.Tensor]:
-    """Uma passada de cima para baixo pelos vizinhos. Devolve a dissonância de cada neurônio,
-    por camada (mesma ordem de model.layers)."""
+def dissonance_deltas(
+    model, cache, y, span: float, beta: float, K: float, half: bool = False
+) -> list[torch.Tensor]:
+    """Uma passada de cima para baixo pelos vizinhos (um passo de Kuramoto por camada, pesos
+    reais). Devolve o Δθ com sinal de cada camada, por amostra (mesma ordem de model.layers).
+
+    sin(θ+δ) − sin θ = 2 cos(θ + δ/2) sin(δ/2) e cos(θ+δ) − cos θ = −2 sin(θ + δ/2) sin(δ/2):
+    exato, sem a subtração que perde δ pequeno. `half`: a transposta (o grosso do custo) roda
+    em fp16, com a diferença reescalada pelo máximo para não estourar nem zerar."""
     n_layers = len(model.layers)
     p = cache.logits.softmax(1)
     th_out = span * math.pi * (1 - p)
     target = span * math.pi * (1 - F.one_hot(y, p.shape[1]).to(p.dtype))
-    th_out_n = th_out + beta * (target - th_out)
-    scores = [None] * n_layers
-    scores[-1] = neuron_reduce(th_out_n - th_out)
-    th_up, th_up_n = th_out, th_out_n
+    deltas = [None] * n_layers
+    deltas[-1] = beta * (target - th_out)
+    th_up, d_up = th_out, deltas[-1]
     for h in range(n_layers - 1, 0, -1):  # camada escondida h (acts[h]), de cima para baixo
         a = cache.acts[h]
-        th = span * math.pi * (1 - a) / 2
-        diff = torch.cat([th_up_n.sin() - th_up.sin(), th_up_n.cos() - th_up.cos()])
+        diff = _phase_diff(th_up, d_up)
         shape2 = torch.Size((2 * a.shape[0], *a.shape[1:]))
-        t_sin, t_cos = model.transpose(h, diff, shape2).chunk(2)
-        d_th = K * (th.cos() * t_sin - th.sin() * t_cos)
-        scores[h - 1] = neuron_reduce(d_th)
-        th_up, th_up_n = th, th + d_th
-    return scores
+        if half:
+            c = diff.abs().max().clamp_min(1e-30)
+            w = model.layers[h].weight.half()
+            t = model.transpose(h, (diff / c).half(), shape2, weight=w).float() * c
+        else:
+            t = model.transpose(h, diff, shape2)
+        th, d_th = _phase_drive(a, t, span, K)
+        deltas[h - 1] = d_th
+        th_up, d_up = th, d_th
+    return deltas
+
+
+@torch.no_grad()
+def dissonance(model, cache, y, span: float, beta: float, K: float) -> list[torch.Tensor]:
+    """Dissonância (|Δθ| médio) de cada neurônio, por camada."""
+    return [neuron_reduce(d) for d in dissonance_deltas(model, cache, y, span, beta, K)]
+
+
+def per_neuron(w: torch.Tensor, like: torch.Tensor) -> torch.Tensor:
+    """Peso por neurônio (C,) na forma de um tensor de saída (B, C[, H, W])."""
+    return w.view(1, -1, *[1] * (like.dim() - 2))
+
+
+@torch.no_grad()
+def neuron_weights(model, deltas, mode: str, k: int, power: float) -> list[torch.Tensor]:
+    """Quanto cada neurônio recebe da correção (0 a 1).
+
+    spread: (d / d_max)^power. power = 0 dá peso igual a todos; quanto maior, mais a correção
+        se concentra nos mais dissonantes.
+    source: os k mais dissonantes de cada camada são a origem. Recebem peso 1, e os vizinhos
+        recebem na proporção da dissonância que as origens causam neles: para cima pelos pesos
+        de saída da origem, para baixo pelos pesos de entrada dela."""
+    scores = [neuron_reduce(d) for d in deltas]
+    if mode == "spread":
+        return [(s / s.max().clamp_min(1e-30)) ** power for s in scores]
+    n = len(deltas)
+    src = [s.topk(min(k, s.numel())).indices for s in scores]
+    w = []
+    for li in range(n):
+        got = torch.zeros_like(scores[li])
+        layer = model.layers[li]
+        if li > 0:  # a origem da camada de baixo alimenta esta pelos pesos de entrada desta
+            d_src = deltas[li - 1][:, src[li - 1]]
+            wt = layer.weight
+            if isinstance(layer, torch.nn.Linear) and d_src.dim() > 2:
+                wt = wt.view(wt.shape[0], deltas[li - 1].shape[1], -1)[:, src[li - 1]]
+                wt = wt.reshape(wt.shape[0], -1)
+            else:
+                wt = wt[:, src[li - 1]]
+            got += neuron_reduce(model.forward_nobias(li, d_src, weight=wt))
+        if li < n - 1:  # a origem da camada de cima recebe desta: a culpa desce pelos pesos dela
+            w_up = model.layers[li + 1].weight[src[li + 1]]
+            d_up = deltas[li + 1][:, src[li + 1]]
+            got += neuron_reduce(model.transpose(li + 1, d_up, deltas[li].shape, weight=w_up))
+        wl = got / got.max().clamp_min(1e-30)
+        wl[src[li]] = 1.0
+        w.append(wl)
+    return w
+
+
+@torch.no_grad()
+def directed_step(model, x, y, mode, k, args):
+    """Correção única na rede toda, dirigida pela dissonância e pesada por neuron_weights.
+
+    Cada neurônio muda os pesos de entrada no sentido da sua dissonância (fase invertida:
+    Δθ > 0 = desligar, então Δz desejado = −Δθ) × a atividade que chega. O passo de cada camada
+    tem norma η·‖W‖: só a direção vem da regra."""
+    cache = model.forward_cache(x)
+    deltas = dissonance_deltas(model, cache, y, args.span, args.beta, args.K, args.half)
+    ws = neuron_weights(model, deltas, mode, k, args.power)
+    for li, (layer, d, w) in enumerate(zip(model.layers, deltas, ws)):
+        model.set_param_grads(li, cache.acts[li], d * per_neuron(w, d))
+        g_w, g_b = layer.weight.grad, layer.bias.grad
+        norm = torch.sqrt(g_w.square().sum() + g_b.square().sum()).clamp_min(1e-30)
+        c = args.lr * layer.weight.norm() / norm
+        layer.weight -= c * g_w
+        layer.bias -= c * g_b
+        layer.weight.grad = layer.bias.grad = None
+    return True
+
+
+def align(model, x, y, mode, k, args) -> list[float]:
+    """cos entre o ΔW da regra e −∇ do backprop, por camada (só relatado)."""
+    model.zero_grad(set_to_none=True)
+    F.cross_entropy(model(x), y).backward()
+    grads = [layer.weight.grad.clone() for layer in model.layers]
+    with torch.no_grad():
+        cache = model.forward_cache(x)
+        deltas = dissonance_deltas(model, cache, y, args.span, args.beta, args.K, args.half)
+        ws = neuron_weights(model, deltas, mode, k, args.power)
+        out = []
+        for li, (layer, d, w) in enumerate(zip(model.layers, deltas, ws)):
+            model.set_param_grads(li, cache.acts[li], d * per_neuron(w, d))
+            out.append(F.cosine_similarity(layer.weight.grad.flatten(), grads[li].flatten(), 0))
+    model.zero_grad(set_to_none=True)
+    return [v.item() for v in out]
 
 
 def neuron_mean(t: torch.Tensor) -> torch.Tensor:
@@ -181,7 +296,14 @@ def run(args, select, k, sigma, device):
     g_val = make_generator(args.seed, STREAM_NOISE + 1, device)
     scale = [layer.weight.abs().mean().item() for layer in model.layers]
     opt = torch.optim.Adam(model.parameters(), 1e-3) if select == "backprop" else None
-    tag = select if select == "backprop" else f"{select} k={k} σ={sigma}"
+    if select == "backprop":
+        tag = select
+    elif select == "spread":
+        tag = f"spread p={args.power} η={args.lr}"
+    elif select == "source":
+        tag = f"source k={k} η={args.lr}"
+    else:
+        tag = f"{select} k={k} σ={sigma}"
     if select == "path" and args.prop_k:
         tag += f" prop={args.prop_k}"
     out = []
@@ -193,6 +315,8 @@ def run(args, select, k, sigma, device):
                 opt.zero_grad(set_to_none=True)
                 F.cross_entropy(model(x), y).backward()
                 opt.step()
+            elif select in DIRECTED:
+                directed_step(model, x, y, select, k, args)
             else:
                 vi = torch.randint(len(train), (args.batch_size,), generator=g_val, device=device)
                 xv, yv = train.prep(train.x[vi]), train.y[vi]
@@ -202,7 +326,11 @@ def run(args, select, k, sigma, device):
         dt = time.perf_counter() - t0
         acc = accuracy(model, test)
         out.append((acc, dt))
-        extra = "" if opt is not None else f"  aceitos {100 * acc_n / steps:.0f}%"
+        if select in DIRECTED:
+            cos = align(model, x, y, select, k, args)
+            extra = "  cos " + " ".join(f"{c:.2f}" for c in cos)
+        else:
+            extra = "" if opt is not None else f"  aceitos {100 * acc_n / steps:.0f}%"
         print(f"  [{tag}] época {ep + 1}: teste {100 * acc:.2f}%  {dt:.2f} s/época{extra}")
     return out
 
@@ -220,6 +348,9 @@ def main():
     p.add_argument("--batch-size", type=int, default=128)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--device", default="cuda")
+    p.add_argument("--half", action="store_true", help="spread/source: transposta em fp16")
+    p.add_argument("--power", type=float, default=2.0, help="spread: expoente de d/d_max")
+    p.add_argument("--lr", type=float, default=1e-3, help="spread/source: passo = η·‖W‖")
     p.add_argument("--prop-k", type=int, default=None, help="path: por quantos neurônios desce")
     p.add_argument(
         "--test", default="other", choices=["other", "same"], help="lote em que o ajuste é testado"
@@ -228,7 +359,12 @@ def main():
     dev = torch.device(a.device)
     summary = []
     for sel in a.select:
-        combos = [(None, None)] if sel == "backprop" else [(k, s) for k in a.k for s in a.sigma]
+        if sel == "backprop":
+            combos = [(None, None)]
+        elif sel in DIRECTED:
+            combos = [(k, None) for k in a.k]
+        else:
+            combos = [(k, s) for k in a.k for s in a.sigma]
         for k, s in combos:
             res = run(a, sel, k, s, dev)
             summary.append((sel, k, s, res[-1][0], sum(t for _, t in res) / len(res)))

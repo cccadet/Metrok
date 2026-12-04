@@ -73,13 +73,47 @@ etapa 2, 1 seed, 1 neurônio por camada por lote, ruído 0,5 × a escala dos pes
   com o gradiente verdadeiro em 40 a 62% das vezes. Com a dissonância descendo por todas as
   conexões, a concordância vai a 91 a 99%.
 
+### Correção única na rede toda, dirigida pela dissonância (`--select spread|source`)
+
+Sem ruído e sem teste. Uma descida de cima para baixo (um passo de Kuramoto por camada, pesos
+reais) dá o Δθ de cada neurônio. Cada neurônio muda os pesos de entrada no sentido do seu Δθ ×
+a atividade que chega (a fórmula do plano), uma vez por lote. O que muda entre as versões é quanto
+cada neurônio recebe:
+
+- **spread p:** peso (d / d_máx)^p. p = 0 dá o mesmo peso a todos; p maior concentra a correção
+  nos mais dissonantes.
+- **source k:** os k mais dissonantes de cada camada são a origem e recebem peso 1. Os vizinhos
+  recebem na proporção da dissonância que a origem causa neles (para cima pelos pesos de saída
+  dela, para baixo pelos de entrada).
+
+O passo de cada camada tem norma η·‖W‖ (η = 0,01, SGD, sem Adam), span 0,1. CIFAR-10, CNN da
+etapa 2, 1 seed, 50 épocas. A passada de fase usa kernels fundidos (`torch.compile`); sem isso ela
+sozinha custava mais que um passo inteiro de backprop.
+
+| Versão | Pico (época) | Final (50) | Tempo × backprop | cos com ∇ na 1ª camada, época 50 |
+|---|---|---|---|---|
+| Backprop (Adam) | 58,0% (16) | 55,2% | 1,0 (1,78 s) | — |
+| spread p = 0 (todos iguais) | 43,2% (4) | 37,4% | 1,6 | 0,99 |
+| spread p = 2 | 44,4% (6) | 32,3% | 1,6 | 0,00 |
+| spread p = 4 | 42,6% (3) | 10,0% (diverge) | 1,6 | — |
+| source k = 1 | 44,1% (8) | 10,0% (diverge) | 1,8 | — |
+| source k = 8 | **48,1% (19)** | 36,5% | 1,9 | 0,79 (2ª e 3ª: 0,00) |
+
+- Dar a direção pela dissonância dobra a acurácia das versões com ruído (~20% → 43–48%) e cabe no
+  limite de 2× o tempo do backprop.
+- Todas sobem rápido nas primeiras épocas, param em 43–48% e depois pioram.
+- **O controle p = 0 aponta o culpado.** Ele concorda 0,99 com o gradiente e mesmo assim para em
+  43%, enquanto o backprop com Adam chega a 58%. Logo o limite atual é o passo (tamanho fixo,
+  sem Adam e sem decaimento), não a escolha dos neurônios. A comparação entre as versões ainda
+  não é justa.
+- **Concentrar demais desliga as primeiras camadas.** Com p ≥ 2 ou poucas origens, o cosseno das
+  camadas de baixo vai a 0: quase só a saída aprende, e com p = 4 e k = 1 a rede diverge.
+- A versão source k = 8 (a origem espalhando a correção pelos vizinhos) teve o melhor pico, 48,1%.
+
 ### Próximo passo em discussão
 
-Dar a direção sem ruído: ΔW = sinal da dissonância do neurônio × atividade de entrada a_j, uma vez
-só (sem relaxação) e só nos neurônios mais dissonantes. É a fórmula do plano, local, sem T passos.
-Com a dissonância descendo completa, fica perto do meProp (Sun et al., 2017, backprop só nos k
-maiores componentes). A novidade possível está na combinação: culpa pela fase, passada única e
-atualização seletiva.
+Repetir as versões com um passo que decai (ou com Adam, como as outras regras), para comparar a
+seleção sem o ruído do passo fixo. Depois, rodar com 3 seeds a melhor versão.
 
 ## Hipótese
 
