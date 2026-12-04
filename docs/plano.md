@@ -145,13 +145,54 @@ Custo por passo em redes mais largas (mesma CNN, lote 128, ms por passo):
   ~2,5× menos que um passo de backprop. Na rede pequena, o custo fixo de cada operação domina e
   as versões ficam 1,4–1,8× mais lentas.
 - **Ainda falta acurácia.** Mesmo com tudo, a regra fica em ~47% contra 58% do backprop com Adam.
-  A versão com todos os neurônios concorda 0,97 com o gradiente e mesmo assim para em 43%, então
-  o limite restante é o otimizador (SGD com passo normalizado contra Adam), não o sentido.
+  (A causa do teto foi achada depois, na seção seguinte: faltava f'(z), não era o otimizador.)
+
+### Adam só nos escolhidos e a derivada local (`--opt adam --mobility`)
+
+`RowAdam`: Adam com momentos e contador de passos por neurônio, mexendo só nas linhas escolhidas.
+Lr 1e-3, como o backprop.
+
+**Causa do teto de 41–43%.** Mesmo com Adam e concordância de 0,95–1,00 com o gradiente, a regra
+completa parava em 41%. Trocando o sinal camada por camada pelo gradiente verdadeiro, o defeito
+estava nas duas primeiras convoluções: o Δθ é a mudança desejada na *ativação*, e o ajuste dos
+pesos precisa dela na *pré-ativação*, ou seja, × f'(z) do próprio neurônio (a mesma correção
+`mobility` da etapa 1, informação local). A concordância do vetor da camada esconde isso, mas o
+Adam trabalha peso por peso e amplia o erro. Com f'(z), a 1ª época empata com o backprop (47,4%
+contra 47,1%). Os testes anteriores (spread, source, sparse com passo normalizado) não tinham esse
+fator.
+
+**Rede pequena (32-64-128), 20 épocas, 1 seed:**
+
+| Versão | Pico (época) | Final (20) | s/época (× backprop) | Tempo até 55% |
+|---|---|---|---|---|
+| Backprop (Adam) | 58,0% (16) | 57,6% | 1,78 (1,0) | ~9 s |
+| k = 8 | 56,5% (20) | 56,5% | 2,74 (1,5) | 45 s |
+| **k = 16** | **59,2% (12)** | **59,1%** | 2,93 (1,6) | 17 s |
+| k = 32 | 58,2% (19) | 57,4% | 3,41 (1,9) | 21 s |
+| k = 128 (todos) | 58,2% (16) | 57,5% | 3,46 (1,9) | 17 s |
+
+**Rede larga (256-512-1024), 20 épocas, 1 seed:**
+
+| Versão | Pico (época) | Final (20) | s/época (× backprop) | Tempo total |
+|---|---|---|---|---|
+| Backprop (Adam) | 55,8% (20) | 55,8% | 70,4 (1,0) | 1.405 s |
+| k = 16 | 41,1% (18) | 39,8% | 24,5 (0,35) | 495 s |
+| k = 32 | 44,8% (20) | 44,8% | 25,7 (0,36) | 514 s |
+
+- **Na rede pequena a regra empata ou passa o backprop em acurácia.** Com k = 16 (metade dos
+  neurônios da 1ª camada, um oitavo da 3ª), 59,1% no fim contra 57,6%, a 1,6× o tempo por época.
+- **Na rede larga cada época custa ~1/3 da do backprop, mas aprende muito mais devagar.** Em 20
+  épocas a regra não chega a 45%; o backprop passa de 48% na 1ª época (67 s). No tempo total para
+  a mesma acurácia, o backprop ganha.
+- **O que importa é a fração de neurônios corrigidos, não o número.** k = 16 é metade da 1ª camada
+  na rede pequena e 6% na larga (1,5% na 3ª). Para aprender no mesmo ritmo, k teria que crescer com
+  a largura, e aí o custo volta a crescer junto.
 
 ### Próximo passo em discussão
 
-Trocar o passo normalizado por Adam (ou momento) só nas linhas escolhidas, e treinar uma rede
-larga (256-512-1024) com k = 16 a 32 contra o backprop, medindo acurácia e tempo total.
+Na rede larga, compensar os poucos neurônios por passo (k proporcional à largura, ou passo maior
+para quem é escolhido raramente) e ver se o tempo total até a mesma acurácia fica abaixo do
+backprop. Confirmar o resultado da rede pequena com 3 seeds.
 
 ## Hipótese
 

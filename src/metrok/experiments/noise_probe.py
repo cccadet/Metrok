@@ -45,9 +45,10 @@ STREAM_NOISE = 4_000
 DIRECTED = ("spread", "source", "sparse")
 
 
-def build(task: str):
+def build(task: str, channels: tuple[int, ...] = (32, 64, 128)):
     if task == "cifar10":
-        return SmallCNN((32, 64, 128)), "cifar10_cnn32-64-128_tanh", make_cifar10()
+        arch = f"cifar10_cnn{'-'.join(map(str, channels))}_tanh"
+        return SmallCNN(channels), arch, make_cifar10()
     return MLP([784, 256, 256, 10]), "mnist_mlp784-256-256-10_tanh", make_mnist()
 
 
@@ -175,7 +176,9 @@ def directed_step(model, x, y, mode, k, args):
 
 
 @torch.no_grad()
-def sparse_path(model, cache, y, k: int, span: float, beta: float, K: float):
+def sparse_path(
+    model, cache, y, k: int, span: float, beta: float, K: float, mobility: bool = False
+):
     """Caminho de culpa largo: em cada camada, só os k mais dissonantes passam a dissonância
     para baixo, e só pelos pesos deles (fatia das linhas/filtros). A transposta custa k·C em vez
     de C·C, então o custo cresce com k e não com a largura da rede.
@@ -197,6 +200,8 @@ def sparse_path(model, cache, y, k: int, span: float, beta: float, K: float):
         shape2 = torch.Size((2 * a.shape[0], *a.shape[1:]))
         t = model.transpose(h, diff, shape2, weight=layers[h].weight[idx])
         th, d_th = _phase_drive(a, t, span, K)
+        if mobility:  # o neurônio só se move na medida da própria derivada f'(z) (local)
+            d_th = d_th * model.derivative(h, cache)
         idx = neuron_reduce(d_th).topk(min(k, d_th.shape[1])).indices
         chosen[h - 1], deltas[h - 1] = idx, d_th[:, idx]
         th_up, d_up = th[:, idx], d_th[:, idx]
@@ -219,18 +224,57 @@ def row_grads(model, li: int, a_in: torch.Tensor, s: torch.Tensor):
 @torch.no_grad()
 def sparse_updates(model, x, y, k, args):
     cache = model.forward_cache(x)
-    chosen, deltas = sparse_path(model, cache, y, k, args.span, args.beta, args.K)
+    chosen, deltas = sparse_path(
+        model, cache, y, k, args.span, args.beta, args.K, getattr(args, "mobility", False)
+    )
     return [
         (idx, *row_grads(model, li, cache.acts[li], d))
         for li, (idx, d) in enumerate(zip(chosen, deltas))
     ]
 
 
+class RowAdam:
+    """Adam que só mexe nas linhas (neurônios) escolhidas: momentos e contador de passos por
+    neurônio, de modo que um neurônio parado não anda pelo momento acumulado."""
+
+    def __init__(self, model, b1=0.9, b2=0.999, eps=1e-12):
+        self.b1, self.b2, self.eps = b1, b2, eps
+        self.st = [
+            {
+                "mw": torch.zeros_like(layer.weight),
+                "vw": torch.zeros_like(layer.weight),
+                "mb": torch.zeros_like(layer.bias),
+                "vb": torch.zeros_like(layer.bias),
+                "t": torch.zeros_like(layer.bias),
+            }
+            for layer in model.layers
+        ]
+
+    @torch.no_grad()
+    def step(self, li, layer, idx, g_w, g_b, lr):
+        st, b1, b2 = self.st[li], self.b1, self.b2
+        t = st["t"][idx] + 1
+        st["t"][idx] = t
+        c1, c2 = 1 - b1**t, 1 - b2**t
+        for name, p, g in (("w", layer.weight, g_w), ("b", layer.bias, g_b)):
+            m = b1 * st["m" + name][idx] + (1 - b1) * g
+            v = b2 * st["v" + name][idx] + (1 - b2) * g * g
+            st["m" + name][idx], st["v" + name][idx] = m, v
+            shape = (-1, *[1] * (g.dim() - 1))
+            upd = (m / c1.view(shape)) / ((v / c2.view(shape)).sqrt() + self.eps)
+            p[idx] -= lr * upd
+
+
 @torch.no_grad()
 def sparse_step(model, x, y, k, args):
     """Ajuste só nos escolhidos, no sentido Δθ × atividade de entrada. O passo das linhas
     escolhidas tem norma η·‖W[escolhidos]‖."""
-    for layer, (idx, g_w, g_b) in zip(model.layers, sparse_updates(model, x, y, k, args)):
+    ups = sparse_updates(model, x, y, k, args)
+    if args.opt == "adam":
+        for li, (layer, (idx, g_w, g_b)) in enumerate(zip(model.layers, ups)):
+            args.adam.step(li, layer, idx, g_w, g_b, args.lr_now)
+        return True
+    for layer, (idx, g_w, g_b) in zip(model.layers, ups):
         norm = torch.sqrt(g_w.square().sum() + g_b.square().sum()).clamp_min(1e-30)
         c = args.lr_now * layer.weight[idx].norm() / norm
         layer.weight[idx] -= c * g_w
@@ -370,7 +414,7 @@ def noise_step(model, x, y, xv, yv, select, k, sigma, scale, g, args):
 
 def run(args, select, k, sigma, device):
     seed_everything(args.seed)
-    model, arch, data = build(args.task)
+    model, arch, data = build(args.task, tuple(args.channels))
     load_shared_init(model, arch, args.seed)
     model.to(device)
     train, test = data.train.to(device), data.test.to(device)
@@ -393,6 +437,9 @@ def run(args, select, k, sigma, device):
         tag += f" prop={args.prop_k}"
     if args.decay == "cos" and select in DIRECTED:
         tag += " cos"
+    if select == "sparse" and args.opt == "adam":
+        tag += " adam"
+        args.adam = RowAdam(model)
     total = args.epochs * math.ceil(len(train) / args.batch_size)
     step_i = 0
     out = []
@@ -450,6 +497,9 @@ def main():
     p.add_argument(
         "--decay", default="none", choices=["none", "cos"], help="passo η ao longo do treino"
     )
+    p.add_argument("--opt", default="norm", choices=["norm", "adam"], help="sparse: passo")
+    p.add_argument("--mobility", action="store_true", help="sparse: Δθ × f'(z) do neurônio")
+    p.add_argument("--channels", type=int, nargs="+", default=[32, 64, 128])
     p.add_argument("--half", action="store_true", help="spread/source: transposta em fp16")
     p.add_argument("--power", type=float, default=2.0, help="spread: expoente de d/d_max")
     p.add_argument("--lr", type=float, default=1e-3, help="spread/source: passo = η·‖W‖")
