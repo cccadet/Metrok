@@ -116,6 +116,25 @@ CUDA). `step_mem_mb` = pico − memória já alocada no começo da época, lido 
 Para economizar memória de verdade seria preciso uma versão em streaming (camada por camada,
 fases in-place), e mesmo assim o teto provável é empatar com o backprop.
 
+## Etapa 2
+
+`uv run python -m metrok.experiments.stage2 [--rule ...] [--ablation ...]` (aceita várias de cada).
+`SmallCNN`: conv 32 (s1) → conv 64 (s2) → conv 128 (s2) → densa 10, tanh, sem pooling (redução
+por stride, para toda camada ser linear com transposta simples). CIFAR-10 em uint8 na GPU,
+normalizado por lote (`Split.transform`), sem aumento de dados. Avaliação em lotes de 1000.
+
+- `LayerNet` (em `models/mlp.py`) dá às regras operações locais que valem para densa e conv:
+  `forward_nobias` (acoplamento de baixo = a própria convolução), `transpose` (acoplamento de
+  cima = convolução transposta, ou seja, só o campo receptivo) e `set_param_grads`.
+- Padrões: os da etapa 1, com **T = 4**. T = 4 alinha tanto quanto T = 8 (cos 0.98 a 1.00) pela
+  metade do custo; T = 2 não alcança a 1ª camada.
+- **Custo**: ~57 ms por passo contra ~4 ms do backprop (~15×). O gargalo é a banda de memória
+  (θ da 1ª conv = 16 MB por tensor, ~30 passadas elementwise por passo de fase). `torch.compile`
+  dá só −8%. A GPU satura com 1 processo, então rodar em paralelo não acelera; padrão `jobs = 1`. Com
+  `jobs > 1`, o `epoch_time_s` de cada rodada sai inflado pela disputa pela GPU e não serve para comparar.
+- Exploratória (1 seed, 10 épocas): Total V1 59.1% e V3 58.9% contra DFA 50.5% e backprop 55.6%.
+- O DFA quebra nas convoluções (1 época: 36.8%, abaixo do `readout`), como o plano previa.
+
 Os CLIs mostram uma barra de progresso (tqdm) em épocas somadas de todas as rodadas, com ETA.
 
 ## Métricas por rodada

@@ -34,5 +34,9 @@ def gradient_alignment(
 
 
 @torch.no_grad()
-def accuracy(model: nn.Module, x: torch.Tensor, y: torch.Tensor) -> float:
-    return (model(x).argmax(1) == y).float().mean().item()
+def accuracy(model: nn.Module, split, chunk: int = 1000) -> float:
+    """Acurácia em lotes de `chunk`: avaliar tudo de uma vez estoura a memória nas CNNs."""
+    correct = torch.zeros((), device=split.y.device)
+    for x, y in split.chunks(chunk):
+        correct += (model(x).argmax(1) == y).sum()
+    return correct.item() / len(split)

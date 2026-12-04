@@ -41,8 +41,8 @@ def init_weights_(model: nn.Module, generator: torch.Generator) -> None:
     """Uniforme em ±1/sqrt(fan_in), como o padrão do nn.Linear, mas com gerador próprio."""
     with torch.no_grad():
         for module in model.modules():
-            if isinstance(module, nn.Linear):
-                bound = 1 / math.sqrt(module.in_features)
+            if isinstance(module, (nn.Linear, nn.Conv2d)):
+                bound = 1 / math.sqrt(module.weight[0].numel())  # fan_in
                 nn.init.uniform_(module.weight, -bound, bound, generator=generator)
                 if module.bias is not None:
                     nn.init.uniform_(module.bias, -bound, bound, generator=generator)

@@ -9,7 +9,7 @@ import math
 import torch
 import torch.nn.functional as F
 
-from metrok.models.mlp import MLP
+from metrok.models.mlp import LayerNet
 from metrok.rules.base import LearningRule, StepStats
 from metrok.seeding import STREAM_FEEDBACK, make_generator
 
@@ -20,28 +20,26 @@ class DFA(LearningRule):
     def __init__(self):
         self.B: list[torch.Tensor] = []
 
-    def setup(self, model: MLP, seed, device):
+    def setup(self, model: LayerNet, seed, device):
         g = make_generator(seed, STREAM_FEEDBACK)
-        n_out = model.sizes[-1]
+        n_out = model.n_classes
         self.B = []
-        for n_l in model.sizes[1:-1]:
+        for shape in model.hidden_shapes():
             bound = 1 / math.sqrt(n_out)
-            b = (torch.rand(n_out, n_l, generator=g) * 2 - 1) * bound
+            b = (torch.rand(n_out, math.prod(shape), generator=g) * 2 - 1) * bound
             self.B.append(b.to(device))
 
     @torch.no_grad()
-    def compute_grads(self, model: MLP, x, y):
+    def compute_grads(self, model: LayerNet, x, y):
         cache = model.forward_cache(x)
         logits = cache.logits
-        n = x.shape[0]
         e = F.softmax(logits, dim=1) - F.one_hot(y, logits.shape[1]).to(logits.dtype)
-        layers = model.layers
-        n_layers = len(layers)
+        n_layers = len(model.layers)
         for l in range(1, n_layers + 1):  # camada l: pesos layers[l-1]
             if l == n_layers:
                 delta = e
             else:
-                delta = (e @ self.B[l - 1]) * model.derivative(l, cache)
-            layers[l - 1].weight.grad = delta.T @ cache.acts[l - 1] / n
-            layers[l - 1].bias.grad = delta.mean(0)
+                shape = cache.acts[l].shape
+                delta = (e @ self.B[l - 1]).reshape(shape) * model.derivative(l, cache)
+            model.set_param_grads(l - 1, cache.acts[l - 1], delta)
         return StepStats(loss=F.cross_entropy(logits, y), logits=logits)

@@ -62,7 +62,10 @@ def train(
     opt = make_optimizer(cfg.optimizer, model.parameters(), cfg.lr)
     data_gen = make_generator(seed, STREAM_DATA)
     train_split, test_split = train_split.to(device), test_split.to(device)
-    align_batch = (train_split.x[: cfg.batch_size], train_split.y[: cfg.batch_size])
+    align_batch = (
+        train_split.prep(train_split.x[: cfg.batch_size]),
+        train_split.y[: cfg.batch_size],
+    )
     cuda = device.type == "cuda"
     result = TrainResult()
 
@@ -108,7 +111,7 @@ def train(
             "epoch": epoch,
             "train_loss": loss_sum / count,
             "train_acc": correct / count,
-            "test_acc": accuracy(model, test_split.x, test_split.y),
+            "test_acc": accuracy(model, test_split),
             "epoch_time_s": epoch_time,
         }
         if cuda:

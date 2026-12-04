@@ -4,6 +4,7 @@ O dataset usa uma seed própria e fixa, independente da seed da rodada: todas as
 todas as regras veem exatamente os mesmos pontos.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
@@ -14,9 +15,22 @@ import torch
 class Split:
     x: torch.Tensor
     y: torch.Tensor
+    # Aplicada a cada lote (ex.: uint8 → float normalizado). None = x já está pronto.
+    transform: Callable[[torch.Tensor], torch.Tensor] | None = None
 
     def to(self, device) -> "Split":
-        return Split(self.x.to(device), self.y.to(device))
+        return Split(self.x.to(device), self.y.to(device), self.transform)
+
+    def prep(self, x: torch.Tensor) -> torch.Tensor:
+        return x if self.transform is None else self.transform(x)
+
+    def __len__(self) -> int:
+        return len(self.y)
+
+    def chunks(self, size: int):
+        """Lotes em ordem, já transformados (avaliação)."""
+        for i in range(0, len(self), size):
+            yield self.prep(self.x[i : i + size]), self.y[i : i + size]
 
 
 @dataclass
@@ -70,4 +84,4 @@ def batches(split: Split, batch_size: int, generator: torch.Generator):
     perm = torch.randperm(n, generator=generator).to(split.x.device)
     for i in range(0, n, batch_size):
         idx = perm[i : i + batch_size]
-        yield split.x[idx], split.y[idx]
+        yield split.prep(split.x[idx]), split.y[idx]

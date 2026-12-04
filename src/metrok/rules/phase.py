@@ -52,7 +52,7 @@ import math
 import torch
 import torch.nn.functional as F
 
-from metrok.models.mlp import MLP
+from metrok.models.mlp import LayerNet
 from metrok.rules.base import LearningRule, StepStats
 from metrok.seeding import STREAM_FEEDBACK, STREAM_PHASE, make_generator
 
@@ -76,6 +76,12 @@ def coupling(theta_i: torch.Tensor, theta_j: torch.Tensor, w: torch.Tensor) -> t
     return torch.cos(theta_i) * (torch.sin(theta_j) @ w.T) - torch.sin(theta_i) * (
         torch.cos(theta_j) @ w.T
     )
+
+
+def coupling_op(theta_i: torch.Tensor, theta_j: torch.Tensor, op) -> torch.Tensor:
+    """Mesma soma que `coupling`, com a matriz dada por uma operação linear `op` (densa,
+    convolução ou convolução transposta) que leva a forma de θ_j para a de θ_i."""
+    return torch.cos(theta_i) * op(torch.sin(theta_j)) - torch.sin(theta_i) * op(torch.cos(theta_j))
 
 
 class PhaseDissonance(LearningRule):
@@ -140,7 +146,7 @@ class PhaseDissonance(LearningRule):
             "down_coupling": self.down_coupling,
         }
 
-    def lowest_phase_layer(self, model: MLP) -> int:
+    def lowest_phase_layer(self, model: LayerNet) -> int:
         """Índice (1-based) da camada escondida de fase mais baixa."""
         n_hidden = len(model.layers) - 1
         if self.phase_layers is None:
@@ -152,25 +158,24 @@ class PhaseDissonance(LearningRule):
             return torch.quantile(d.flatten(), self.tau_pct / 100)
         return self.tau
 
-    def setup(self, model: MLP, seed, device):
+    def setup(self, model: LayerNet, seed, device):
         self.B = []
         if self.variant == "V2":
             g = make_generator(seed, STREAM_FEEDBACK)
-            # B[l-1] substitui W^{l+1} (forma n_{l+1} x n_l) no acoplamento de volta.
-            for n_l, n_up in zip(model.sizes[1:-1], model.sizes[2:]):
-                bound = 1 / math.sqrt(n_l)
-                self.B.append(((torch.rand(n_up, n_l, generator=g) * 2 - 1) * bound).to(device))
+            # B[l-1] substitui W^{l+1} (mesma forma) no acoplamento de volta.
+            for layer in model.layers[1:]:
+                w = layer.weight
+                bound = 1 / math.sqrt(w[0].numel())
+                self.B.append(((torch.rand(w.shape, generator=g) * 2 - 1) * bound).to(device))
         self.noise_gen = make_generator(seed, STREAM_PHASE, device=device)
 
-    def _up_matrix(self, model: MLP, l: int) -> torch.Tensor:
-        """Matriz (n_{l+1}, n_l) que leva a fase da camada l+1 para a camada l."""
-        if self.variant == "V2":
-            return self.B[l - 1]
-        return model.layers[l].weight
+    def _up_weight(self, l: int) -> torch.Tensor | None:
+        """Peso que leva a fase da camada l+1 para a camada l (None = o do forward)."""
+        return self.B[l - 1] if self.variant == "V2" else None
 
     def relax(
         self,
-        model: MLP,
+        model: LayerNet,
         hidden0: list[torch.Tensor],
         out: torch.Tensor,
         noise: float,
@@ -181,19 +186,25 @@ class PhaseDissonance(LearningRule):
         `out`. hidden0[idx] é a camada escondida first + idx."""
         thetas = [h.clone() for h in hidden0]
         n_hidden = len(thetas)
-        dt = self.phase_dtype
+        # sin e cos empilhados no eixo do lote: (2B, ...). Uma convolução (ou transposta) leva
+        # os dois de uma vez, e cada camada calcula sin/cos uma vez por passo, não por vizinho.
+        # Como acoplamentos de cima e de baixo são lineares, somam antes de separar:
+        #   drive_i = cos θ_i · (Wᵀ sin θ_up + W sin θ_down) − sin θ_i · (Wᵀ cos θ_up + W cos θ_down)
+        sc_out = torch.cat([torch.sin(out), torch.cos(out)])
         for _ in range(self.T):
+            sc = [torch.cat([torch.sin(th), torch.cos(th)]) for th in thetas]
             new = []
             for idx in range(n_hidden):
                 l = first + idx  # camada escondida l (1-based)
-                up = thetas[idx + 1] if idx + 1 < n_hidden else out
-                # Σ_k W^{l+1}[k, i] sin(θ_k − θ_i): w[i, k] = W^{l+1}[k, i]
-                drive = coupling(thetas[idx], up, self._up_matrix(model, l).T.to(dt))
+                up = sc[idx + 1] if idx + 1 < n_hidden else sc_out
+                shape2 = torch.Size((2 * thetas[idx].shape[0], *thetas[idx].shape[1:]))
+                t = model.transpose(l, up, shape2, self._up_weight(l))
                 if idx > 0 and self.down_coupling:
                     # camada de baixo com fase (entrada e camadas de backprop não têm)
-                    drive = drive + coupling(
-                        thetas[idx], thetas[idx - 1], model.layers[l - 1].weight.to(dt)
-                    )
+                    t = t + model.forward_nobias(l - 1, sc[idx - 1])
+                t_sin, t_cos = t.chunk(2)
+                s_i, c_i = sc[idx].chunk(2)
+                drive = c_i * t_sin - s_i * t_cos
                 if mobility is not None:
                     drive = drive * mobility[idx]
                 theta = thetas[idx] + self.K * drive
@@ -205,37 +216,32 @@ class PhaseDissonance(LearningRule):
             thetas = new
         return thetas
 
-    def compute_grads(self, model: MLP, x, y):
+    def compute_grads(self, model: LayerNet, x, y):
         with torch.no_grad():
             cache = model.forward_cache(x)
             signals, extras = self._phase_signals(model, cache, y)
-        n = x.shape[0]
-        n_layers = len(model.layers)
-        k = self.lowest_phase_layer(model)
-        # Camadas acima da de fase mais baixa: pseudo-gradiente direto.
-        for l in range(k + 1, n_layers + 1):
-            layer = model.layers[l - 1]
-            layer.weight.grad = signals[l].T @ cache.acts[l - 1] / n
-            layer.bias.grad = signals[l].mean(0)
-        if k == 1:
-            layer = model.layers[0]
-            layer.weight.grad = signals[1].T @ cache.acts[0] / n
-            layer.bias.grad = signals[1].mean(0)
-        else:
+            n_layers = len(model.layers)
+            k = self.lowest_phase_layer(model)
+            # Camadas acima da de fase mais baixa: pseudo-gradiente direto.
+            for l in range(k + 1, n_layers + 1):
+                model.set_param_grads(l - 1, cache.acts[l - 1], signals[l])
+            if k == 1:
+                model.set_param_grads(0, cache.acts[0], signals[1])
+        if k > 1:
             # Ablação: o sinal de fase da camada k desce por backprop até a entrada. O
             # autograd também escreve o grad da camada k, igual a s_kᵀ a_{k-1} / n.
             for layer in model.layers[:k]:
                 for prm in layer.parameters():
                     prm.grad = None
             h = x
-            for layer in model.layers[: k - 1]:
-                h = model.act_fn(layer(h))
-            z_k = model.layers[k - 1](h)
-            z_k.backward(signals[k] / n)
+            for i in range(k - 1):
+                h = model.act_fn(model.apply_layer(i, h))
+            z_k = model.apply_layer(k - 1, h)
+            z_k.backward(signals[k] / x.shape[0])
         logits = cache.logits
         return StepStats(loss=F.cross_entropy(logits, y).detach(), logits=logits, extras=extras)
 
-    def _phase_signals(self, model: MLP, cache, y):
+    def _phase_signals(self, model: LayerNet, cache, y):
         """Sinal s_l = máscara · sin(Δθ_l) / (βπ) por camada com fase (k..L)."""
         logits = cache.logits
         dt = self.phase_dtype
