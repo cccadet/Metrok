@@ -12,6 +12,7 @@ O ganho é guardado nos próprios pesos (W_i ← (1 + Δg_i)·W_i), então a red
 """
 
 import argparse
+import math
 import time
 
 import torch
@@ -111,11 +112,22 @@ def run(args, n_cons, device):
             "adam_g": VecAdam(sizes, device),
             "opt_w": torch.optim.Adam([layer.weight for layer in model.layers], args.lr),
         }
+    if args.decay == "cos":
+        tag += ", passo decaindo"
+    total = args.epochs * math.ceil(len(train) / args.batch_size)
+    lr_neuron0 = args.lr_neuron
     out, step = [], 0
     for ep in range(args.epochs):
         torch.cuda.synchronize(device)
         t0 = time.perf_counter()
         for x, y in batches(train, args.batch_size, g_data):
+            if args.decay == "cos":  # ganho, limiar e pesos decaem juntos até 0
+                mult = 0.5 * (1 + math.cos(math.pi * step / total))
+                args.lr_neuron = lr_neuron0 * mult
+                opts = [opt] if opt is not None else [st["opt_w"]]
+                for o in opts:
+                    for group in o.param_groups:
+                        group["lr"] = args.lr * mult
             if opt is not None:
                 opt.zero_grad(set_to_none=True)
                 F.cross_entropy(model(x), y).backward()
@@ -148,6 +160,9 @@ def main():
     p.add_argument("--backprop", action="store_true", help="roda também o backprop (Adam)")
     p.add_argument("--lr", type=float, default=1e-3, help="Adam dos pesos (e do backprop)")
     p.add_argument("--lr-neuron", type=float, default=1e-2, help="Adam de ganho e limiar")
+    p.add_argument(
+        "--decay", default="none", choices=["none", "cos"], help="passo ao longo do treino"
+    )
     p.add_argument("--span", type=float, default=0.1)
     p.add_argument("--beta", type=float, default=0.5)
     p.add_argument("--K", type=float, default=1.0)
@@ -158,7 +173,11 @@ def main():
     a = p.parse_args()
     dev = torch.device(a.device)
     runs = ([None] if a.backprop else []) + a.consolidate
-    summary = [run(a, n, dev) for n in runs]
+    lr_neuron0 = a.lr_neuron
+    summary = []
+    for n in runs:
+        a.lr_neuron = lr_neuron0
+        summary.append(run(a, n, dev))
     print("\nversão                                 pico (época)   final    s/época")
     for tag, res in summary:
         accs = [r[0] for r in res]
