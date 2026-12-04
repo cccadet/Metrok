@@ -36,7 +36,12 @@ def main():
     p.add_argument("--widths", type=int, nargs="+", default=[1, 4, 8], help="× (32, 64, 128)")
     p.add_argument("--groups", type=int, nargs="+", default=[1, 2, 4, 8])
     p.add_argument("--batch-size", type=int, default=128)
+    p.add_argument(
+        "--deterministic", action="store_true", help="cudnn determinístico, como no treino"
+    )
     a = p.parse_args()
+    torch.backends.cudnn.deterministic = a.deterministic
+    torch.backends.cudnn.benchmark = False
     dev = torch.device("cuda")
     args = argparse.Namespace(span=0.1, beta=0.5, K=1.0, lr_neuron=1e-2)
     x = torch.randn(a.batch_size, 3, 32, 32, device=dev)

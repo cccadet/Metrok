@@ -247,11 +247,51 @@ cima, a 4,8 s/época (contra 3,2). Os satélites laterais e o de baixo diluem o 
 de acrescentar informação: o erro de um neurônio vem de para onde ele manda a saída, não de quem
 está ao lado dele nem de quem o alimenta.
 
+**Escuta esparsa de verdade (`--groups G`, `experiments/satellite_bench.py`).** Os canais de cada
+camada são divididos em G grupos e cada central escuta só o grupo correspondente de cima (1/G); a
+volta vira uma convolução em grupos (1/G das contas). A densa da saída continua escutando todos.
+
+Acurácia, rede pequena, 20 épocas, 1 seed:
+
+| Escuta | Final (pico) |
+|---|---|
+| Toda (máscara densa, acima) | 60,4% |
+| 1/2 | 61,0% |
+| 1/4 | 58,0% (58,7%) |
+| 1/8 | 58,4% |
+| Backprop simples | 57,6% |
+
+Rede larga (256-512-1024), escuta 1/4, 20 épocas: **38,5% (pico 44,8%)** contra 55,8% do backprop. Na
+densa da saída (8.192 entradas por neurônio) a escuta aprendida só chega a cos 0,16 com os pesos de
+ida, e a rede larga aprende mal.
+
+Tempo e memória por passo (lote 128; × backprop):
+
+| Canais | Escuta | cudnn livre: tempo / memória | cudnn determinístico (o do treino): tempo / memória |
+|---|---|---|---|
+| 32-64-128 | toda | 1,67 / 3,34 | 1,43 / 3,34 |
+| 32-64-128 | 1/8 | 1,37 / 3,34 | 1,95 / 7,07 |
+| 128-256-512 | 1/4 | 1,24 / 3,45 | 1,26 / 3,45 |
+| 256-512-1024 | toda | 1,61 / 1,97 | 1,67 / 1,97 |
+| 256-512-1024 | 1/4 | **0,85 / 0,90** | 1,79 / 1,95 |
+| 256-512-1024 | 1/8 | **0,76 / 0,90** | **0,76 / 0,90** |
+
+- **Escutar 1/2 a 1/8 dos neurônios de cima quase não custa acurácia na rede pequena** (58–61%, todos
+  acima do backprop simples).
+- **Na rede mais larga, com 1/8, os satélites ficam abaixo do backprop em tempo (0,76×) e memória
+  (0,90×) por passo.** É a primeira vez que alguma versão fica abaixo do backprop nas duas medidas.
+- **Mas o ganho depende do algoritmo que o cudnn escolhe para a convolução em grupos,** que é mal
+  otimizada: em modo determinístico a escuta 1/4 na rede larga custou 1,79× e o treino levou 111 s
+  por época contra 70 do backprop. Na rede pequena a memória sobe para 3–7× por causa do espaço de
+  trabalho dessas convoluções.
+- **Na rede larga a acurácia ainda não acompanha** (38–45% contra 56%). O gargalo visível é a escuta
+  da camada densa da saída, que a sincronia aprende devagar com 8.192 entradas.
+
 ### Próximo passo em discussão
 
 Os satélites são a parte mais nova até aqui: retorno separado, aprendido por sincronia, que pode
-ser esparso. Falta mostrar que a escuta esparsa economiza tempo de verdade (operações esparsas ou
-satélites que escutam só vizinhos no espaço) e confirmar com 3 seeds.
+ser esparso. Falta: fazer a escuta da camada densa aprender mais rápido na rede larga, um kernel
+de escuta esparsa que não dependa da escolha do cudnn, e confirmar com 3 seeds.
 
 ## Hipótese
 
