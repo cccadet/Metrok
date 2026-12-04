@@ -75,7 +75,14 @@ def _phase_drive(a: torch.Tensor, t: torch.Tensor, span: float, K: float):
 
 @torch.no_grad()
 def dissonance_deltas(
-    model, cache, y, span: float, beta: float, K: float, half: bool = False
+    model,
+    cache,
+    y,
+    span: float,
+    beta: float,
+    K: float,
+    half: bool = False,
+    mobility: bool = False,
 ) -> list[torch.Tensor]:
     """Uma passada de cima para baixo pelos vizinhos (um passo de Kuramoto por camada, pesos
     reais). Devolve o Δθ com sinal de cada camada, por amostra (mesma ordem de model.layers).
@@ -101,6 +108,8 @@ def dissonance_deltas(
         else:
             t = model.transpose(h, diff, shape2)
         th, d_th = _phase_drive(a, t, span, K)
+        if mobility:  # o neurônio só se move na medida da própria derivada f'(z) (local)
+            d_th = d_th * model.derivative(h, cache)
         deltas[h - 1] = d_th
         th_up, d_up = th, d_th
     return deltas
