@@ -34,7 +34,10 @@ def make_xor() -> ToyDataset:
 
 
 def make_spirals(
-    n_per_class: int = 500, noise: float = 0.3, turns: float = 2.0, test_frac: float = 0.2,
+    n_per_class: int = 500,
+    noise: float = 0.3,
+    turns: float = 2.0,
+    test_frac: float = 0.2,
     seed: int = 0,
 ) -> ToyDataset:
     """Duas espirais entrelaçadas, normalizadas para mais ou menos [-1, 1]."""

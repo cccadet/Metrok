@@ -53,8 +53,10 @@ def train(
     seed: int,
     device: torch.device,
     log_fn=None,
+    epoch_fn=None,
 ) -> TrainResult:
-    """`log_fn(metrics: dict, step: int)` é chamado a cada `log_every` épocas."""
+    """`log_fn(metrics: dict, step: int)` é chamado a cada `log_every` épocas;
+    `epoch_fn()` ao fim de toda época (barra de progresso)."""
     model.to(device)
     rule.setup(model, seed, device)
     opt = make_optimizer(cfg.optimizer, model.parameters(), cfg.lr)
@@ -68,6 +70,8 @@ def train(
         if cuda:
             torch.cuda.synchronize()
             torch.cuda.reset_peak_memory_stats(device)
+            # O que já está alocado (dados, pesos, estado do otimizador) não depende da regra.
+            mem_base = torch.cuda.memory_allocated(device)
         t0 = time.perf_counter()
         # Acumula na própria GPU: um .item() por passo obrigaria a CPU a esperar a GPU a cada
         # lote. Só sincroniza no fim da época.
@@ -91,7 +95,11 @@ def train(
         extras_sum = {k: v.item() for k, v in extras_sum.items()}
         if cuda:
             torch.cuda.synchronize()
+            # Lido antes da avaliação, que roda o teste inteiro de uma vez e marcaria o pico.
+            peak = torch.cuda.max_memory_allocated(device)
         epoch_time = time.perf_counter() - t0
+        if epoch_fn is not None:
+            epoch_fn()
 
         if epoch % cfg.log_every and epoch != cfg.epochs:
             continue
@@ -104,7 +112,9 @@ def train(
             "epoch_time_s": epoch_time,
         }
         if cuda:
-            m["peak_mem_mb"] = torch.cuda.max_memory_allocated(device) / 2**20
+            m["peak_mem_mb"] = peak / 2**20  # total, inclui o dataset na GPU
+            # Memória de trabalho do passo (ativações, grafo, fases): é a que a regra muda.
+            m["step_mem_mb"] = (peak - mem_base) / 2**20
         m.update({k: v / n_steps for k, v in extras_sum.items()})
         if cfg.align_every and (epoch % cfg.align_every == 0 or epoch == cfg.epochs):
             m.update(gradient_alignment(model, rule, *align_batch))

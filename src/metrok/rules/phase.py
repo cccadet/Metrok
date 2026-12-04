@@ -11,6 +11,11 @@ Cada neurônio (escondido e de saída) ganha uma fase θ. Fase 0 = "ligado", π 
 4. Dissonância d = 1 − cos(θ_emp − θ_livre).
 5. Só neurônios com d > τ atualizam.
 
+`mobility` (fora do plano): o drive de cada neurônio é multiplicado por f'(z_i), então um
+neurônio saturado quase não mexe a fase. É local (o neurônio conhece a própria ativação) e faz
+o Δθ que desce carregar f' em cada camada, como a regra da cadeia.
+`down_coupling` (padrão True = plano): acoplamento também com a camada de baixo.
+
 `span` (fora do plano; padrão 1 = plano): todas as fases ficam em [0, span·π]. O acoplamento
 transmite o erro multiplicado por cos(θ_k − θ_i); com span = 1 esse fator troca de sinal
 conforme a ativação do neurônio (cos(π − θ_i) = −cos θ_i). Com span pequeno, cos(·) > 0
@@ -90,6 +95,8 @@ class PhaseDissonance(LearningRule):
         phase_layers: int | None = None,
         phase_dtype: torch.dtype = torch.float32,
         span: float = 1.0,
+        mobility: bool = False,
+        down_coupling: bool = True,
     ):
         if tau_mode not in ("fixed", "percentile"):
             raise ValueError("tau_mode must be 'fixed' or 'percentile'")
@@ -109,6 +116,8 @@ class PhaseDissonance(LearningRule):
         self.phase_layers = phase_layers
         self.phase_dtype = phase_dtype
         self.span = span
+        self.mobility = mobility
+        self.down_coupling = down_coupling
         self.B: list[torch.Tensor] = []
         self.noise_gen: torch.Generator | None = None
 
@@ -127,6 +136,8 @@ class PhaseDissonance(LearningRule):
             "phase_layers": "total" if self.phase_layers is None else self.phase_layers,
             "phase_dtype": str(self.phase_dtype).removeprefix("torch."),
             "span": self.span,
+            "mobility": self.mobility,
+            "down_coupling": self.down_coupling,
         }
 
     def lowest_phase_layer(self, model: MLP) -> int:
@@ -164,6 +175,7 @@ class PhaseDissonance(LearningRule):
         out: torch.Tensor,
         noise: float,
         first: int = 1,
+        mobility: list[torch.Tensor] | None = None,
     ) -> list[torch.Tensor]:
         """T passos síncronos de Kuramoto nos escondidos `first`..L-1, com a saída presa em
         `out`. hidden0[idx] é a camada escondida first + idx."""
@@ -177,10 +189,13 @@ class PhaseDissonance(LearningRule):
                 up = thetas[idx + 1] if idx + 1 < n_hidden else out
                 # Σ_k W^{l+1}[k, i] sin(θ_k − θ_i): w[i, k] = W^{l+1}[k, i]
                 drive = coupling(thetas[idx], up, self._up_matrix(model, l).T.to(dt))
-                if idx > 0:  # camada de baixo com fase (entrada e camadas de backprop não têm)
+                if idx > 0 and self.down_coupling:
+                    # camada de baixo com fase (entrada e camadas de backprop não têm)
                     drive = drive + coupling(
                         thetas[idx], thetas[idx - 1], model.layers[l - 1].weight.to(dt)
                     )
+                if mobility is not None:
+                    drive = drive * mobility[idx]
                 theta = thetas[idx] + self.K * drive
                 if noise > 0:
                     theta = theta + noise * torch.randn(
@@ -235,8 +250,13 @@ class PhaseDissonance(LearningRule):
         out_target = span * (1 - target)
         out_nudge = out_free + self.beta * (out_target - out_free)
 
-        free = self.relax(model, hidden0, out_free, noise=self.sigma, first=k)
-        nudged = self.relax(model, hidden0, out_nudge, noise=0.0, first=k)
+        mob = None
+        if self.mobility:
+            # Neurônio saturado mexe menos a fase: drive × f'(z). Assim o Δθ que desce pelas
+            # camadas carrega f' em cada uma, como a regra da cadeia.
+            mob = [model.derivative(l, cache).to(dt) for l in range(k, n_layers)]
+        free = self.relax(model, hidden0, out_free, noise=self.sigma, first=k, mobility=mob)
+        nudged = self.relax(model, hidden0, out_nudge, noise=0.0, first=k, mobility=mob)
         deltas = [b - a for a, b in zip(free, nudged)] + [out_nudge - out_free]
 
         signals, extras = {}, {}

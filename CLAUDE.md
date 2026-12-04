@@ -93,8 +93,30 @@ fases em [0, π] (span = 1, como no plano) e 10 classes, a maioria das saídas f
 fator vira ≈ −cos θ_i: o sinal troca conforme a ativação do neurônio. No começo do treino o
 alinhamento ainda é bom (cos 0.77), mas cai para ~0 depois de poucas épocas, e todas as
 variantes ficaram abaixo do `readout`. Com span = 0.1 a maior diferença de fase é 0.1π e o fator
-fica sempre positivo. Padrões da etapa 1: span = 0.1, T = 8, K = 0.2, σ = 0.005. O fp64 nas fases
+fica sempre positivo. Padrões da etapa 1: span = 0.1, T = 8, K = 0.2, σ = 0.005, mobility. O fp64 nas fases
 dá o mesmo resultado do fp32, então a precisão não é o gargalo.
+
+**Achado 2: `mobility`.** No Total, o cosseno da 1ª camada com o gradiente caía de 0.60 para
+0.15 ao longo do treino: o Δθ descia de uma camada para a outra sem o fator f'(z), e a tanh
+satura. Com o drive de cada neurônio × f'(zᵢ) (local), o cosseno fica em 0.90–0.97 e o Total
+chega a 97.7% em 10 épocas. Desligar o acoplamento de baixo sozinho não ajuda. Padrão da etapa 1:
+`mobility=True`, acoplamento de baixo ligado (como no plano). Ressalva: com span pequeno +
+mobility, a dinâmica fica no regime linear e calcula quase a regra da cadeia (cos ≈ 1), como o
+Equilibrium Propagation. A novidade possível está no mecanismo local, não num sinal diferente.
+
+**Resultado da etapa 1 (3 seeds, 20 épocas, GPU, 8.4 min): portão passa.** Total V1 97.75 ± 0.16,
+V3 97.52, V2 97.37, contra DFA 97.25 e backprop 97.63. V4 (ruído) quebra: 89.6%. A regra de
+fase é ~7× mais lenta por época (T = 8, duas relaxações) e não economiza memória.
+
+**Achado 3: memória.** Do jeito que está implementada, a regra de fase usa 2.5 a 3.7× mais
+memória por passo que o backprop (sonda com MLP 784-2048×k-10, lote 2048): ela guarda todas as
+ativações, como o backprop, e ainda θ_livre e θ_emp de todas as camadas. O DFA também usa mais
+que o backprop. Para o MLP da etapa 1 a métrica não distingue nada (~9 MB de buffers fixos do
+CUDA). `step_mem_mb` = pico − memória já alocada no começo da época, lido antes da avaliação.
+Para economizar memória de verdade seria preciso uma versão em streaming (camada por camada,
+fases in-place), e mesmo assim o teto provável é empatar com o backprop.
+
+Os CLIs mostram uma barra de progresso (tqdm) em épocas somadas de todas as rodadas, com ETA.
 
 ## Métricas por rodada
 

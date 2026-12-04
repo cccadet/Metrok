@@ -172,3 +172,16 @@ def test_total_reaches_first_layer_and_fp64_matches_fp32():
     assert grads[torch.float64].abs().max() > 0
     cos = F.cosine_similarity(grads[torch.float32].flatten(), grads[torch.float64].flatten(), 0)
     assert cos > 0.99
+
+
+def test_mobility_recovers_chain_rule_in_linear_regime():
+    """span pequeno + mobility + só acoplamento de cima: a dinâmica de fase vira a regra da
+    cadeia linearizada, e o pseudo-gradiente de todas as camadas se alinha ao do backprop."""
+    m, (x, y) = _model((2, 32, 32, 3)), _batch(n=128)
+    bp = _bp_grads(m, x, y)
+    rule = PhaseDissonance(variant="V3", span=0.1, T=8, K=0.2, mobility=True, down_coupling=False)
+    rule.setup(m, 0, CPU)
+    rule.compute_grads(m, x, y)
+    for i in range(3):
+        g = m.layers[i].weight.grad.flatten()
+        assert F.cosine_similarity(g, bp[f"layers.{i}.weight"].flatten(), 0) > 0.9

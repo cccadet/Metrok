@@ -24,6 +24,7 @@ from metrok.experiments.common import (
     add_phase_args,
     add_run_args,
     build_rule,
+    epoch_tick,
     fmt_cos,
     fmt_pct,
     log_mlflow,
@@ -82,7 +83,7 @@ def run_one(rule_name: str, ablation: str, seed: int, args, device) -> dict:
     rule = build_rule(rule_name, args, phase_layers=phase_layers)
     if args.phase_dtype == "float64" and hasattr(rule, "phase_dtype"):
         rule.phase_dtype = torch.float64
-    res = train(model, rule, data.train, data.test, cfg, seed, device)
+    res = train(model, rule, data.train, data.test, cfg, seed, device, epoch_fn=epoch_tick)
     params = {
         "task": "mnist",
         "seed": seed,
@@ -106,7 +107,7 @@ def main(argv=None):
     add_phase_args(p)
     # Achados da busca na etapa 1 (ver CLAUDE.md): span pequeno evita a troca de sinal do
     # acoplamento; T e K maiores levam o sinal até a primeira camada; σ acompanha o span.
-    p.set_defaults(span=0.1, T=8, K=0.2, sigma=0.005)
+    p.set_defaults(span=0.1, T=8, K=0.2, sigma=0.005, mobility=True)
     args = p.parse_args(argv)
 
     rules = {"all": BASE_RULES + PHASE_RULES, "phase": PHASE_RULES}.get(args.rule, [args.rule])
@@ -118,7 +119,8 @@ def main(argv=None):
 
     cfgs = configs(rules, ablations)
     combos = [(r, a, s) for r, a in cfgs for s in args.seeds]
-    outs = run_parallel(run_one, combos, args, device)
+    epochs = train_overrides(args).get("epochs", TRAIN.epochs)
+    outs = run_parallel(run_one, combos, args, device, total_epochs=epochs * len(combos))
     results = {}
     for (r, a, s), out in zip(combos, outs):
         results[(r, a, s)] = out["summary"]
@@ -130,7 +132,7 @@ def main(argv=None):
     )
     print(
         f"{'regra':<10} {'abl.':<6} {'teste final (%)':>17} {'melhor (%)':>17} "
-        f"{'s/época':>8} {'mem MB':>7}  cos(Δ,∇) por camada"
+        f"{'s/época':>8} {'passo MB':>8}  cos(Δ,∇) por camada"
     )
     dfa_best = None
     if ("dfa", "-", args.seeds[0]) in results:
@@ -139,14 +141,14 @@ def main(argv=None):
         rows = [results[(r, a, s)] for s in args.seeds]
         finals = [x["test_acc"] for x in rows]
         t = sum(x["epoch_time_s"] for x in rows) / len(rows)
-        mem = max(x.get("peak_mem_mb", float("nan")) for x in rows)
+        mem = max(x.get("step_mem_mb", float("nan")) for x in rows)
         mark = ""
         if a == "total":
             ok = min(finals) >= GATE and (dfa_best is None or sum(finals) / len(finals) >= dfa_best)
             mark = "PASSA" if ok else ""
         print(
             f"{r:<10} {a:<6} {fmt_pct(finals):>17} "
-            f"{fmt_pct([x['best_test_acc'] for x in rows]):>17} {t:8.2f} {mem:7.0f}  "
+            f"{fmt_pct([x['best_test_acc'] for x in rows]):>17} {t:8.2f} {mem:8.2f}  "
             f"{fmt_cos(rows)}  {mark}"
         )
     print("\ndissonância média por camada (Total):")

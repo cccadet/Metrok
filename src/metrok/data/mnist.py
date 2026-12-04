@@ -6,8 +6,6 @@ de um gerador próprio (`data.toy.batches`).
 
 from pathlib import Path
 
-import torch
-
 from metrok.data.toy import Split, ToyDataset
 
 DATA_DIR = Path("data")

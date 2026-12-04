@@ -23,6 +23,7 @@ from metrok.experiments.common import (
     add_phase_args,
     add_run_args,
     build_rule,
+    epoch_tick,
     fmt_cos,
     fmt_pct,
     log_mlflow,
@@ -67,7 +68,7 @@ def run_one(task: str, rule_name: str, seed: int, args, device) -> dict:
     arch = f"{task}_mlp{'-'.join(map(str, sizes))}_{args.activation}"
     load_shared_init(model, arch, seed)
     rule = build_rule(rule_name, args)
-    res = train(model, rule, data.train, data.test, cfg, seed, device)
+    res = train(model, rule, data.train, data.test, cfg, seed, device, epoch_fn=epoch_tick)
     params = {
         "task": task,
         "seed": seed,
@@ -101,7 +102,8 @@ def main(argv=None):
         setup_mlflow("stage0")
 
     combos = [(t, r, s) for t in tasks for r in rules for s in args.seeds]
-    outs = run_parallel(run_one, combos, args, device)
+    total = sum(train_overrides(args).get("epochs", TASKS[t]["train"].epochs) for t, _, _ in combos)
+    outs = run_parallel(run_one, combos, args, device, total_epochs=total)
     results = {}
     for (t, r, s), out in zip(combos, outs):
         results[(t, r, s)] = out["summary"]
