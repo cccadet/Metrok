@@ -307,12 +307,26 @@ com os algoritmos de convolução comum, que são estáveis. Por passo, × backp
   (forward + gradiente dos pesos a cada lote); a escuta esparsa só reduz a volta, e a volta leva
   seno e cosseno (lote dobrado). A memória extra nas redes menores vem das fases guardadas.
 
+**Acurácia na rede larga: o gargalo era a escuta da camada densa (`--dense-listen`).** Na rede larga
+cada neurônio da saída recebe 65.536 conexões, e a sincronia por ruído (128 amostras por vez) só
+levava a escuta a cos 0,15 com os pesos de ida. Teste com a escuta exata (oracle, só diagnóstico):
+50,2% na 4ª época, contra 35% antes. Mecanismo **solo**: a cada lote, 2.048 centrais oscilam um de
+cada vez (em fila, em ciclo) e os satélites gravam a resposta exata de cima. Em conta, é ler aos
+poucos as colunas de W da camada densa (um espelho de pesos com sondas uma a uma). As convoluções
+continuam com a sincronia por ruído.
+
+Rede larga, escuta 1/8, densa por solo, 20 épocas, 1 seed: **pico 53,7% (época 17)**, final 46,1%,
+49,5 s/época, escuta 0,97–0,99 em todas as camadas. Backprop: 55,8%, ~70 s/época. A acurácia oscila
+muito entre épocas (47–54% da 5ª em diante); o passo dos ganhos e limiares (lr 1e-2) provavelmente
+está grande demais para a rede larga.
+
 ### Próximo passo em discussão
 
 Os satélites são a parte mais nova até aqui: retorno separado, aprendido por sincronia, que pode
-ser esparso, e na rede larga já roda mais rápido e com menos memória que o backprop. Falta: fazer a
-escuta da camada densa aprender mais rápido na rede larga (a acurácia ainda fica em ~40% contra
-56%) e confirmar com 3 seeds.
+ser esparso, e na rede larga já roda mais rápido e com menos memória que o backprop. Com a escuta
+da densa por solo, a rede larga chega a 53,7% de pico (backprop 55,8%), mas oscila. Falta:
+estabilizar (passo menor ou decaindo para ganho e limiar) e confirmar com 3 seeds. Ver
+`docs/antes-do-paper.md`.
 
 ## Hipótese
 
