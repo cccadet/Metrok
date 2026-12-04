@@ -18,7 +18,7 @@ import time
 import torch
 import torch.nn.functional as F
 
-from metrok.data.toy import batches
+from metrok.data.toy import Split, batches
 from metrok.experiments.noise_probe import build, dissonance_deltas, neuron_mean
 from metrok.metrics import accuracy
 from metrok.seeding import STREAM_DATA, load_shared_init, make_generator, seed_everything
@@ -97,6 +97,7 @@ def run(args, n_cons, device):
     load_shared_init(model, arch, args.seed)
     model.to(device)
     train, test = data.train.to(device), data.test.to(device)
+    train_eval = Split(train.x[:10_000], train.y[:10_000], train.transform)  # sobreajuste
     g_data = make_generator(args.seed, STREAM_DATA)
     if n_cons is None:
         tag = "backprop"
@@ -141,8 +142,12 @@ def run(args, n_cons, device):
         torch.cuda.synchronize(device)
         dt = time.perf_counter() - t0
         acc = accuracy(model, test)
+        acc_tr = accuracy(model, train_eval)
         out.append((acc, dt))
-        print(f"  [{tag}] época {ep + 1}: teste {100 * acc:.2f}%  {dt:.2f} s/época", flush=True)
+        print(
+            f"  [{tag}] época {ep + 1}: teste {100 * acc:.2f}%  treino {100 * acc_tr:.2f}%  {dt:.2f} s/época",
+            flush=True,
+        )
     return tag, out
 
 

@@ -30,7 +30,7 @@ import torch
 import torch.nn.functional as F
 from torch.nn import grad as nn_grad
 
-from metrok.data.toy import batches
+from metrok.data.toy import Split, batches
 from metrok.experiments.noise_probe import _phase_diff, _phase_drive, build, neuron_mean
 from metrok.experiments.tuning_probe import VecAdam, shape_like
 from metrok.metrics import accuracy
@@ -273,6 +273,7 @@ def run(args, frac, feedback, device):
     load_shared_init(model, arch, args.seed)
     model.to(device)
     train, test = data.train.to(device), data.test.to(device)
+    train_eval = Split(train.x[:10_000], train.y[:10_000], train.transform)  # sobreajuste
     g_data = make_generator(args.seed, STREAM_DATA)
     g = make_generator(args.seed, STREAM_SAT, device)
     sat = Satellites(
@@ -320,10 +321,11 @@ def run(args, frac, feedback, device):
         torch.cuda.synchronize(device)
         dt = time.perf_counter() - t0
         acc = accuracy(model, test)
+        acc_tr = accuracy(model, train_eval)
         out.append((acc, dt))
         al = " ".join(f"{c:.2f}" for c in sat.alignment())
         print(
-            f"  [{tag}] época {ep + 1}: teste {100 * acc:.2f}%  {dt:.2f} s/época  cos(B, W) {al}",
+            f"  [{tag}] época {ep + 1}: teste {100 * acc:.2f}%  treino {100 * acc_tr:.2f}%  {dt:.2f} s/época  cos(B, W) {al}",
             flush=True,
         )
     return tag, out
