@@ -69,20 +69,26 @@ def train(
             torch.cuda.synchronize()
             torch.cuda.reset_peak_memory_stats(device)
         t0 = time.perf_counter()
-        loss_sum = correct = count = 0.0
-        extras_sum: dict[str, float] = {}
+        # Acumula na própria GPU: um .item() por passo obrigaria a CPU a esperar a GPU a cada
+        # lote. Só sincroniza no fim da época.
+        loss_sum = torch.zeros((), device=device)
+        correct = torch.zeros((), device=device)
+        count = 0
+        extras_sum: dict[str, torch.Tensor] = {}
         n_steps = 0
         model.train()
         for x, y in batches(train_split, cfg.batch_size, data_gen):
             opt.zero_grad(set_to_none=True)
             stats = rule.compute_grads(model, x, y)
             opt.step()
-            loss_sum += stats.loss.item() * len(y)
-            correct += (stats.logits.argmax(1) == y).sum().item()
+            loss_sum += stats.loss * len(y)
+            correct += (stats.logits.argmax(1) == y).sum()
             count += len(y)
             for k, v in stats.extras.items():
-                extras_sum[k] = extras_sum.get(k, 0.0) + v.item()
+                extras_sum[k] = extras_sum[k] + v if k in extras_sum else v.clone()
             n_steps += 1
+        loss_sum, correct = loss_sum.item(), correct.item()
+        extras_sum = {k: v.item() for k, v in extras_sum.items()}
         if cuda:
             torch.cuda.synchronize()
         epoch_time = time.perf_counter() - t0

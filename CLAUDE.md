@@ -62,14 +62,39 @@ etapas 1–3.
 - **Codificação inicial das fases**: escondidas θ = π(1 − tanh)/2, saída θ = π(1 − softmax).
   Na fase livre a saída fica presa na própria predição.
 - **V2**: B substitui W^{l+1} no acoplamento de volta, ainda só entre vizinhos.
+- **span**: fases em [0, span·π]; 1 = plano. Na etapa 1 o padrão é 0.1 (ver Etapa 1).
 - **Controle `readout`**: só a saída aprende. Toda regra precisa ficar bem acima dele.
 - Todas as regras escrevem `.grad` e usam o mesmo otimizador (Adam por padrão).
+- **τ adaptativo** (`--tau-mode percentile --tau-pct P`, o padrão do CLI): atualiza os (100 − P)%
+  mais dissonantes de cada camada, por lote. O τ fixo do plano (1e-4) trava a V2: a dissonância
+  escondida começa em ~1e-7.
+- **Precisão**: d = 2 sin²(Δ/2), nunca 1 − cos(Δ), que vira 0 em fp32 para |Δ| < 3e-4. Δθ
+  escondido abaixo de ~1e-6 se perde na própria subtração θ_emp − θ_livre em fp32: não usar K
+  ou β muito menores que os padrões sem passar as fases para fp64.
+- **Dispositivo**: na etapa 0 CPU e GPU têm a mesma velocidade (o custo é overhead); em redes do
+  tamanho da etapa 1 em diante, a GPU é 20–28× mais rápida. A mesma seed dá números um pouco
+  diferentes em CPU e em GPU, então só compare rodadas feitas no mesmo dispositivo.
 
 ## Etapa 0
 
 `uv run python -m metrok.experiments.stage0 --seeds 0 1 2 --device cpu` (em CPU é mais rápido
 nesse tamanho). XOR com **2** escondidos: com 8, o `readout` já resolve. Espirais com 2 voltas,
-128 escondidos, 600 épocas, lr 0.03. Padrões da fase: K = 0.05, T = 2, β = 0.1, τ = 1e-4.
+128 escondidos, 600 épocas, lr 0.03. Padrões da fase: K = 0.05, T = 2, β = 0.1, τ percentil 50.
+
+## Etapa 1
+
+`uv run python -m metrok.experiments.stage1` (GPU, 6 processos, ~5 min para tudo com 3 seeds).
+MLP 784-256-256-10 tanh, Adam lr 1e-3, lote 128, 20 épocas. Ablação H1 / Total; com 2
+escondidas o H2 coincide com o H1 e não roda à parte. No modo `phase_layers`, o sinal de fase da
+camada mais baixa com fase desce por autograd (regra da cadeia) até a entrada.
+
+**Achado principal: `span`.** O acoplamento leva o erro multiplicado por cos(θ_k − θ_i). Com
+fases em [0, π] (span = 1, como no plano) e 10 classes, a maioria das saídas fica em θ ≈ π, e o
+fator vira ≈ −cos θ_i: o sinal troca conforme a ativação do neurônio. No começo do treino o
+alinhamento ainda é bom (cos 0.77), mas cai para ~0 depois de poucas épocas, e todas as
+variantes ficaram abaixo do `readout`. Com span = 0.1 a maior diferença de fase é 0.1π e o fator
+fica sempre positivo. Padrões da etapa 1: span = 0.1, T = 8, K = 0.2, σ = 0.005. O fp64 nas fases
+dá o mesmo resultado do fp32, então a precisão não é o gargalo.
 
 ## Métricas por rodada
 

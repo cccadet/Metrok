@@ -12,16 +12,26 @@ Exemplos:
 """
 
 import argparse
-import statistics
 from dataclasses import asdict
 
 import torch
 
 from metrok.data.toy import make_spirals, make_xor
+from metrok.experiments.common import (
+    BASE_RULES,
+    PHASE_RULES,
+    add_phase_args,
+    add_run_args,
+    build_rule,
+    fmt_cos,
+    fmt_pct,
+    log_mlflow,
+    run_parallel,
+    setup_mlflow,
+    summarize,
+    train_overrides,
+)
 from metrok.models.mlp import MLP
-from metrok.rules import DFA, Backprop, PhaseDissonance
-from metrok.rules.control import ReadoutOnly
-from metrok.rules.phase import VARIANTS
 from metrok.seeding import load_shared_init, seed_everything
 from metrok.train import TrainConfig, train
 
@@ -40,85 +50,34 @@ TASKS = {
     },
 }
 
-RULE_NAMES = ["readout", "backprop", "dfa"] + [f"phase-{v}" for v in VARIANTS]
+RULE_NAMES = BASE_RULES + PHASE_RULES
 
 
-def build_rule(name: str, args) -> object:
-    if name == "backprop":
-        return Backprop()
-    if name == "dfa":
-        return DFA()
-    if name == "readout":
-        return ReadoutOnly()
-    variant = name.split("-")[1]
-    return PhaseDissonance(
-        variant=variant,
-        K=args.K,
-        T=args.T,
-        tau=args.tau,
-        beta=args.beta,
-        sigma=args.sigma,
-        use_derivative=args.use_derivative,
-    )
-
-
-def run_one(task: str, rule_name: str, seed: int, args, device, mlflow_on: bool) -> dict:
+def run_one(task: str, rule_name: str, seed: int, args, device) -> dict:
+    """Treina uma configuração e devolve resumo, histórico e parâmetros (o MLflow é
+    gravado pelo processo principal: o SQLite não aguenta vários processos escrevendo)."""
+    device = torch.device(device)
+    torch.set_num_threads(1)
     spec = TASKS[task]
     data = spec["data"]()
-    cfg = TrainConfig(**{**asdict(spec["train"]), **_overrides(args)})
+    cfg = TrainConfig(**{**asdict(spec["train"]), **train_overrides(args)})
     seed_everything(seed)
     sizes = [data.train.x.shape[1], *spec["hidden"], data.n_classes]
     model = MLP(sizes, activation=args.activation)
     arch = f"{task}_mlp{'-'.join(map(str, sizes))}_{args.activation}"
     load_shared_init(model, arch, seed)
     rule = build_rule(rule_name, args)
-
-    log_fn = None
-    if mlflow_on:
-        import mlflow
-
-        mlflow.start_run(run_name=f"{task}-{rule_name}-s{seed}")
-        mlflow.log_params(
-            {
-                "task": task,
-                "seed": seed,
-                "arch": arch,
-                "rule_name": rule_name,
-                **rule.params(),
-                **asdict(cfg),
-            }
-        )
-
-        def log_fn(m, step):
-            mlflow.log_metrics({k.replace("/", "_"): v for k, v in m.items()}, step=step)
-
-    try:
-        res = train(model, rule, data.train, data.test, cfg, seed, device, log_fn=log_fn)
-    finally:
-        if mlflow_on:
-            mlflow.end_run()
-    final = res.final
-    return {
-        "test_acc": final["test_acc"],
-        "best_test_acc": res.best("test_acc"),
-        "train_acc": final["train_acc"],
-        **{k: v for k, v in final.items() if k.startswith(("grad_cos", "dissonance", "updated"))},
+    res = train(model, rule, data.train, data.test, cfg, seed, device)
+    params = {
+        "task": task,
+        "seed": seed,
+        "arch": arch,
+        "rule_name": rule_name,
+        "device": str(device),
+        **rule.params(),
+        **asdict(cfg),
     }
-
-
-def _overrides(args) -> dict:
-    out = {}
-    for key in ("epochs", "lr", "batch_size", "optimizer"):
-        val = getattr(args, key)
-        if val is not None:
-            out[key] = val
-    return out
-
-
-def _fmt(vals: list[float]) -> str:
-    mean = statistics.fmean(vals)
-    sd = statistics.stdev(vals) if len(vals) > 1 else 0.0
-    return f"{100 * mean:6.2f} ± {100 * sd:4.2f}"
+    return {"summary": summarize(res), "history": res.history, "params": params}
 
 
 def main(argv=None):
@@ -130,61 +89,40 @@ def main(argv=None):
         default="all",
         help="'phase' = as 4 variantes; 'all' = baselines + variantes",
     )
-    p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
-    p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--activation", default="tanh", choices=["tanh", "relu"])
-    p.add_argument("--epochs", type=int)
-    p.add_argument("--lr", type=float)
-    p.add_argument("--batch-size", type=int)
-    p.add_argument("--optimizer", choices=["adam", "sgd", "momentum"])
-    p.add_argument("--K", type=float, default=0.05)
-    p.add_argument("--T", type=int, default=2)
-    p.add_argument("--tau", type=float, default=1e-4)
-    p.add_argument("--beta", type=float, default=0.1)
-    p.add_argument("--sigma", type=float, default=0.05)
-    p.add_argument(
-        "--use-derivative",
-        action="store_true",
-        help="multiplica sin(Δθ) por f'(z) nos escondidos (fora do plano)",
-    )
-    p.add_argument("--no-mlflow", action="store_true")
+    add_run_args(p)
+    add_phase_args(p)
     args = p.parse_args(argv)
 
     tasks = list(TASKS) if args.task == "all" else [args.task]
-    if args.rule == "all":
-        rules = RULE_NAMES
-    elif args.rule == "phase":
-        rules = [r for r in RULE_NAMES if r.startswith("phase")]
-    else:
-        rules = [args.rule]
+    rules = {"all": RULE_NAMES, "phase": PHASE_RULES}.get(args.rule, [args.rule])
     device = torch.device(args.device)
+    if not args.no_mlflow:
+        setup_mlflow("stage0")
 
-    mlflow_on = not args.no_mlflow
-    if mlflow_on:
-        import mlflow
+    combos = [(t, r, s) for t in tasks for r in rules for s in args.seeds]
+    outs = run_parallel(run_one, combos, args, device)
+    results = {}
+    for (t, r, s), out in zip(combos, outs):
+        results[(t, r, s)] = out["summary"]
+        if not args.no_mlflow:
+            log_mlflow(out, f"{t}-{r}-s{s}")
 
-        mlflow.set_tracking_uri("sqlite:///mlflow.db")
-        mlflow.set_experiment("stage0")
-
-    print(f"device={device}  seeds={args.seeds}")
     passed = {}
     for task in tasks:
         gate = TASKS[task]["gate"]
         print(f"\n== {task} (portão: teste >= {100 * gate:.0f}%) ==")
         print(f"{'regra':<10} {'teste final (%)':>17} {'melhor (%)':>17}  cos(Δ,∇) por camada")
         for rule_name in rules:
-            rows = [run_one(task, rule_name, s, args, device, mlflow_on) for s in args.seeds]
+            rows = [results[(task, rule_name, s)] for s in args.seeds]
             finals = [r["test_acc"] for r in rows]
-            bests = [r["best_test_acc"] for r in rows]
-            cos_keys = sorted(k for k in rows[0] if k.startswith("grad_cos"))
-            cos = "  ".join(
-                f"{k.split('/')[-1].replace('layers.', 'L')}={statistics.fmean(r[k] for r in rows):+.2f}"
-                for k in cos_keys
-            )
             ok = min(finals) >= gate
             passed[(task, rule_name)] = ok
-            mark = "PASSA" if ok else "     "
-            print(f"{rule_name:<10} {_fmt(finals):>17} {_fmt(bests):>17}  {cos}  {mark}")
+            print(
+                f"{rule_name:<10} {fmt_pct(finals):>17} "
+                f"{fmt_pct([r['best_test_acc'] for r in rows]):>17}  {fmt_cos(rows)}  "
+                f"{'PASSA' if ok else ''}"
+            )
 
     for rule_name in rules:
         if rule_name != "readout" and all(passed.get((t, rule_name), False) for t in tasks):

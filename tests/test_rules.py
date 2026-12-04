@@ -120,3 +120,55 @@ def test_training_is_deterministic(tmp_path):
 def test_backprop_solves_xor(tmp_path):
     res = _run(Backprop(), make_xor(), [2, 8, 2], 0, tmp_path, epochs=300, bs=4, lr=0.05)
     assert res.final["test_acc"] == 1.0
+
+
+def test_percentile_tau_updates_requested_fraction():
+    m, (x, y) = _model((2, 64, 3)), _batch(n=128)
+    rule = PhaseDissonance(variant="V1", tau_mode="percentile", tau_pct=80.0)
+    rule.setup(m, 0, CPU)
+    stats = rule.compute_grads(m, x, y)
+    frac = stats.extras["updated_frac/1"].item()
+    assert 0.15 < frac < 0.25
+    assert m.layers[0].weight.grad.abs().max() > 0
+
+
+def test_dissonance_is_not_flushed_to_zero_for_small_deltas():
+    m, (x, y) = _model((2, 64, 3)), _batch(n=128)
+    # Nos padrões (K=0.05, β=0.1) Δθ escondido fica ~1e-3. Bem abaixo disso, Δθ some na
+    # própria subtração θ_emp − θ_livre em fp32 (limitação conhecida).
+    rule = PhaseDissonance(variant="V1", tau=0.0)
+    rule.setup(m, 0, CPU)
+    stats = rule.compute_grads(m, x, y)
+    assert stats.extras["updated_frac/1"].item() > 0.99
+
+
+def test_h1_ablation_backprops_phase_signal_below():
+    """H1 numa rede com 2 escondidas: a camada 2 recebe o sinal de fase s₂ e a camada 1
+    recebe δ₁ = (s₂ W₂) ⊙ f'(z₁), a regra da cadeia a partir de s₂."""
+    m, (x, y) = _model((2, 16, 16, 3)), _batch()
+    rule = PhaseDissonance(variant="V3", phase_layers=1)
+    rule.setup(m, 0, CPU)
+    stats = rule.compute_grads(m, x, y)
+    assert "dissonance/1" not in stats.extras and "dissonance/2" in stats.extras
+    with torch.no_grad():
+        cache = m.forward_cache(x)
+        signals, _ = rule._phase_signals(m, cache, y)
+        delta1 = (signals[2] @ m.layers[1].weight) * m.derivative(1, cache)
+        expected_w1 = delta1.T @ x / len(x)
+        expected_w2 = signals[2].T @ cache.acts[1] / len(x)
+    torch.testing.assert_close(m.layers[0].weight.grad, expected_w1)
+    torch.testing.assert_close(m.layers[1].weight.grad, expected_w2)
+
+
+def test_total_reaches_first_layer_and_fp64_matches_fp32():
+    m, (x, y) = _model((2, 16, 16, 3)), _batch()
+    grads = {}
+    for dt in (torch.float32, torch.float64):
+        rule = PhaseDissonance(variant="V3", phase_dtype=dt)
+        rule.setup(m, 0, CPU)
+        rule.compute_grads(m, x, y)
+        grads[dt] = m.layers[0].weight.grad.clone()
+        assert m.layers[0].weight.grad.dtype == torch.float32
+    assert grads[torch.float64].abs().max() > 0
+    cos = F.cosine_similarity(grads[torch.float32].flatten(), grads[torch.float64].flatten(), 0)
+    assert cos > 0.99

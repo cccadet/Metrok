@@ -11,6 +11,15 @@ Cada neurônio (escondido e de saída) ganha uma fase θ. Fase 0 = "ligado", π 
 4. Dissonância d = 1 − cos(θ_emp − θ_livre).
 5. Só neurônios com d > τ atualizam.
 
+`span` (fora do plano; padrão 1 = plano): todas as fases ficam em [0, span·π]. O acoplamento
+transmite o erro multiplicado por cos(θ_k − θ_i); com span = 1 esse fator troca de sinal
+conforme a ativação do neurônio (cos(π − θ_i) = −cos θ_i). Com span pequeno, cos(·) > 0
+sempre e a dinâmica fica no regime quase linear. Dois modos de τ:
+   fixed       τ absoluto (o do plano). Trava fácil: a dissonância escondida pode ficar
+               ordens de grandeza abaixo da saída.
+   percentile  τ = percentil `tau_pct` de d na camada, por lote. Atualiza a fração
+               (100 − tau_pct)% mais dissonante de cada camada, seja qual for a escala.
+
 Convenção de sinal: como a fase anda ao contrário da ativação, θ_emp − θ_livre na saída
 vale βπ(p − y), que é o gradiente da entropia cruzada. Por isso o pseudo-gradiente é
 +sin(Δθ)/(βπ) · a_j e o passo é ΔW = −η · ... ; isso é a fórmula do plano com o sinal
@@ -24,6 +33,13 @@ Variantes:
   V2  acoplamento de volta (camada de cima → de baixo) com matrizes fixas aleatórias B
   V3  V1 sem limiar (todo neurônio atualiza)
   V4  V1 com ruído σ·N(0, 1) na fase livre, a cada passo
+
+Ablação por camada (`phase_layers`): só as `phase_layers` camadas escondidas de cima têm
+fase e recebem o sinal de dissonância; abaixo delas o sinal da camada de fase mais baixa
+desce por backprop (regra da cadeia). None = Total (todas as camadas, sem backprop).
+  H1     phase_layers = 1 (só a última escondida)
+  H2     phase_layers = ceil(n_escondidas / 2) (metade final)
+  Total  phase_layers = None
 """
 
 import math
@@ -63,22 +79,36 @@ class PhaseDissonance(LearningRule):
     def __init__(
         self,
         variant: str = "V1",
-        K: float = 0.5,
-        T: int = 8,
+        K: float = 0.05,
+        T: int = 2,
         tau: float = 1e-4,
-        beta: float = 0.5,
+        beta: float = 0.1,
         sigma: float = 0.0,
         use_derivative: bool = False,
+        tau_mode: str = "fixed",
+        tau_pct: float = 50.0,
+        phase_layers: int | None = None,
+        phase_dtype: torch.dtype = torch.float32,
+        span: float = 1.0,
     ):
+        if tau_mode not in ("fixed", "percentile"):
+            raise ValueError("tau_mode must be 'fixed' or 'percentile'")
         if variant not in VARIANTS:
             raise ValueError(f"variant must be one of {VARIANTS}")
         self.variant = variant
         self.K = K
         self.T = T
         self.tau = 0.0 if variant == "V3" else tau
+        self.tau_mode = "fixed" if variant == "V3" else tau_mode
+        self.tau_pct = tau_pct
         self.beta = beta
         self.sigma = sigma if variant == "V4" else 0.0
         self.use_derivative = use_derivative
+        if phase_layers is not None and phase_layers < 1:
+            raise ValueError("phase_layers must be >= 1 or None")
+        self.phase_layers = phase_layers
+        self.phase_dtype = phase_dtype
+        self.span = span
         self.B: list[torch.Tensor] = []
         self.noise_gen: torch.Generator | None = None
 
@@ -89,10 +119,27 @@ class PhaseDissonance(LearningRule):
             "K": self.K,
             "T": self.T,
             "tau": self.tau,
+            "tau_mode": self.tau_mode,
+            "tau_pct": self.tau_pct,
             "beta": self.beta,
             "sigma": self.sigma,
             "use_derivative": self.use_derivative,
+            "phase_layers": "total" if self.phase_layers is None else self.phase_layers,
+            "phase_dtype": str(self.phase_dtype).removeprefix("torch."),
+            "span": self.span,
         }
+
+    def lowest_phase_layer(self, model: MLP) -> int:
+        """Índice (1-based) da camada escondida de fase mais baixa."""
+        n_hidden = len(model.layers) - 1
+        if self.phase_layers is None:
+            return 1
+        return max(1, n_hidden - self.phase_layers + 1)
+
+    def _threshold(self, d: torch.Tensor) -> torch.Tensor | float:
+        if self.tau_mode == "percentile":
+            return torch.quantile(d.flatten(), self.tau_pct / 100)
+        return self.tau
 
     def setup(self, model: MLP, seed, device):
         self.B = []
@@ -111,21 +158,28 @@ class PhaseDissonance(LearningRule):
         return model.layers[l].weight
 
     def relax(
-        self, model: MLP, hidden0: list[torch.Tensor], out: torch.Tensor, noise: float
+        self,
+        model: MLP,
+        hidden0: list[torch.Tensor],
+        out: torch.Tensor,
+        noise: float,
+        first: int = 1,
     ) -> list[torch.Tensor]:
-        """T passos síncronos de Kuramoto nos escondidos, com a saída presa em `out`."""
+        """T passos síncronos de Kuramoto nos escondidos `first`..L-1, com a saída presa em
+        `out`. hidden0[idx] é a camada escondida first + idx."""
         thetas = [h.clone() for h in hidden0]
         n_hidden = len(thetas)
+        dt = self.phase_dtype
         for _ in range(self.T):
             new = []
             for idx in range(n_hidden):
-                l = idx + 1  # camada escondida l (1-based)
+                l = first + idx  # camada escondida l (1-based)
                 up = thetas[idx + 1] if idx + 1 < n_hidden else out
                 # Σ_k W^{l+1}[k, i] sin(θ_k − θ_i): w[i, k] = W^{l+1}[k, i]
-                drive = coupling(thetas[idx], up, self._up_matrix(model, l).T)
-                if idx > 0:  # camada de baixo escondida (a entrada não tem fase)
+                drive = coupling(thetas[idx], up, self._up_matrix(model, l).T.to(dt))
+                if idx > 0:  # camada de baixo com fase (entrada e camadas de backprop não têm)
                     drive = drive + coupling(
-                        thetas[idx], thetas[idx - 1], model.layers[l - 1].weight
+                        thetas[idx], thetas[idx - 1], model.layers[l - 1].weight.to(dt)
                     )
                 theta = thetas[idx] + self.K * drive
                 if noise > 0:
@@ -136,36 +190,69 @@ class PhaseDissonance(LearningRule):
             thetas = new
         return thetas
 
-    @torch.no_grad()
     def compute_grads(self, model: MLP, x, y):
-        cache = model.forward_cache(x)
-        logits = cache.logits
+        with torch.no_grad():
+            cache = model.forward_cache(x)
+            signals, extras = self._phase_signals(model, cache, y)
         n = x.shape[0]
-        p = F.softmax(logits, dim=1)
-        target = F.one_hot(y, logits.shape[1]).to(p.dtype)
+        n_layers = len(model.layers)
+        k = self.lowest_phase_layer(model)
+        # Camadas acima da de fase mais baixa: pseudo-gradiente direto.
+        for l in range(k + 1, n_layers + 1):
+            layer = model.layers[l - 1]
+            layer.weight.grad = signals[l].T @ cache.acts[l - 1] / n
+            layer.bias.grad = signals[l].mean(0)
+        if k == 1:
+            layer = model.layers[0]
+            layer.weight.grad = signals[1].T @ cache.acts[0] / n
+            layer.bias.grad = signals[1].mean(0)
+        else:
+            # Ablação: o sinal de fase da camada k desce por backprop até a entrada. O
+            # autograd também escreve o grad da camada k, igual a s_kᵀ a_{k-1} / n.
+            for layer in model.layers[:k]:
+                for prm in layer.parameters():
+                    prm.grad = None
+            h = x
+            for layer in model.layers[: k - 1]:
+                h = model.act_fn(layer(h))
+            z_k = model.layers[k - 1](h)
+            z_k.backward(signals[k] / n)
+        logits = cache.logits
+        return StepStats(loss=F.cross_entropy(logits, y).detach(), logits=logits, extras=extras)
 
-        hidden0 = [encode_hidden(a, model.activation) for a in cache.acts[1:]]
-        out_free = math.pi * (1 - p)
-        out_target = math.pi * (1 - target)
+    def _phase_signals(self, model: MLP, cache, y):
+        """Sinal s_l = máscara · sin(Δθ_l) / (βπ) por camada com fase (k..L)."""
+        logits = cache.logits
+        dt = self.phase_dtype
+        p = F.softmax(logits.to(dt), dim=1)
+        target = F.one_hot(y, logits.shape[1]).to(dt)
+        k = self.lowest_phase_layer(model)
+        n_layers = len(model.layers)
+
+        span = self.span * math.pi
+        hidden0 = [self.span * encode_hidden(a.to(dt), model.activation) for a in cache.acts[k:]]
+        out_free = span * (1 - p)
+        out_target = span * (1 - target)
         out_nudge = out_free + self.beta * (out_target - out_free)
 
-        free = self.relax(model, hidden0, out_free, noise=self.sigma)
-        nudged = self.relax(model, hidden0, out_nudge, noise=0.0)
-
+        free = self.relax(model, hidden0, out_free, noise=self.sigma, first=k)
+        nudged = self.relax(model, hidden0, out_nudge, noise=0.0, first=k)
         deltas = [b - a for a, b in zip(free, nudged)] + [out_nudge - out_free]
-        extras = {}
-        scale = self.beta * math.pi
-        n_layers = len(model.layers)
-        for l in range(1, n_layers + 1):
-            delta = deltas[l - 1]
-            d = 1 - torch.cos(delta)
-            mask = (d > self.tau).to(delta.dtype)
+
+        signals, extras = {}, {}
+        scale = self.beta * span
+        for idx, delta in enumerate(deltas):
+            l = k + idx
+            # 1 − cos(Δ) = 2 sin²(Δ/2); a forma direta vira 0 em fp32 para |Δ| < ~3e-4.
+            d = 2 * torch.sin(delta / 2) ** 2
+            if self.variant == "V3":
+                mask = torch.ones_like(d)
+            else:
+                mask = (d > self._threshold(d)).to(delta.dtype)
             s = torch.sin(delta) * mask / scale
             if self.use_derivative and l < n_layers:
-                s = s * model.derivative(l, cache)
-            layer = model.layers[l - 1]
-            layer.weight.grad = s.T @ cache.acts[l - 1] / n
-            layer.bias.grad = s.mean(0)
-            extras[f"dissonance/{l}"] = d.mean()
-            extras[f"updated_frac/{l}"] = mask.mean()
-        return StepStats(loss=F.cross_entropy(logits, y), logits=logits, extras=extras)
+                s = s * model.derivative(l, cache).to(dt)
+            signals[l] = s.to(logits.dtype)
+            extras[f"dissonance/{l}"] = d.mean().float()
+            extras[f"updated_frac/{l}"] = mask.mean().float()
+        return signals, extras
