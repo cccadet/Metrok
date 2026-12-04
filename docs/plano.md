@@ -238,6 +238,15 @@ conexões a cada lote, 20 épocas.
 - Tempo: 3,2–3,3 s/época contra 1,7–1,9 do backprop. A escuta esparsa ainda roda como densa com
   máscara; a economia só aparece com operações esparsas de verdade.
 
+**4 satélites por central (`--mix 4sat`):** 1 escuta a camada de cima (como acima), 2 escutam
+vizinhos da mesma camada que oscilam em fase com o central (escuta lateral aprendida pela
+correlação das atividades) e 1 escuta a dissonância das entradas do central (camada de baixo, pelos
+pesos de entrada dele). Cada satélite é levado à amplitude do de cima e o central se move pela
+média. Escuta 100%, sincronia, 20 épocas: **58,1%** (pico na época 20), contra 60,4% só com o de
+cima, a 4,8 s/época (contra 3,2). Os satélites laterais e o de baixo diluem o sinal de cima em vez
+de acrescentar informação: o erro de um neurônio vem de para onde ele manda a saída, não de quem
+está ao lado dele nem de quem o alimenta.
+
 ### Próximo passo em discussão
 
 Os satélites são a parte mais nova até aqui: retorno separado, aprendido por sincronia, que pode

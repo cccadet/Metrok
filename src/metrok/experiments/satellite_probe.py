@@ -13,6 +13,8 @@ tende aos pesos de ida sem copiá-los.
 
 `--listen f`: fração dos neurônios de cima que cada central escuta (somando seus S satélites).
 `--feedback fixed`: B aleatório e fixo (controle, como o DFA mas só entre vizinhos).
+`--mix 4sat`: 4 satélites por central: 1 escuta a camada de cima, 2 escutam vizinhos da mesma
+camada que oscilam em fase com ele, 1 escuta a dissonância das entradas (camada de baixo).
 
     uv run python -m metrok.experiments.satellite_probe --listen 1 0.5 0.25
 """
@@ -42,9 +44,15 @@ def listen_mask(w: torch.Tensor, frac: float, g: torch.Generator) -> torch.Tenso
 
 
 class Satellites:
-    def __init__(self, model, frac, feedback, g, lam=0.1, sigma=0.05):
+    def __init__(self, model, frac, feedback, g, lam=0.1, sigma=0.05, mix="up"):
         self.model, self.feedback, self.lam, self.sigma = model, feedback, lam, sigma
+        self.mix = mix
         self.B, self.mask = {}, {}
+        # escuta lateral (mesma camada): quem costuma estar em fase com o central, por canal
+        self.L = [
+            torch.zeros(layer.weight.shape[0], layer.weight.shape[0], device=layer.weight.device)
+            for layer in model.layers[:-1]
+        ]
         for h in range(1, len(model.layers)):  # pesos de escuta da camada h-1 para a h
             w = model.layers[h].weight
             if w.dim() == 2 and model.layers[h - 1].weight.dim() == 4:
@@ -80,8 +88,45 @@ class Satellites:
         return out
 
     @torch.no_grad()
+    def sync_lateral(self, cache):
+        """Satélites laterais: reforçam a escuta dos vizinhos da mesma camada que oscilam em fase
+        com o central (correlação das atividades por canal), sem contar o próprio central."""
+        for li, L in enumerate(self.L):
+            a = cache.acts[li + 1]
+            a = a.transpose(0, 1).flatten(1) if a.dim() == 4 else a.T  # (C, amostras)
+            a = a - a.mean(1, keepdim=True)
+            a = a / a.norm(dim=1, keepdim=True).clamp_min(1e-12)
+            corr = (a @ a.T).clamp_min(0)
+            corr.fill_diagonal_(0)
+            L.mul_(1 - self.lam).add_(corr, alpha=self.lam)
+
+    def mixed(self, cache, up):
+        """4 satélites: 1 de cima (o sinal `up`), 2 da própria camada (vizinhos em fase), 1 de
+        baixo (a dissonância das entradas do central, pelos pesos de entrada dele). Cada um é
+        levado à mesma amplitude do de cima; o central se move pela média."""
+        m = self.model
+        out = list(up)
+        for li in range(len(m.layers) - 1):
+            d = up[li]
+            rms = d.square().mean().sqrt()
+
+            def norm(t, rms=rms):
+                return t * (rms / t.square().mean().sqrt().clamp_min(1e-30))
+
+            L = self.L[li] / self.L[li].sum(1, keepdim=True).clamp_min(1e-12)
+            lat = torch.einsum("ck,bk...->bc...", L, d)
+            parts = [d, norm(lat), norm(lat)]
+            if li > 0:
+                below = m.forward_nobias(li, up[li - 1]) * m.derivative(li + 1, cache)
+                parts.append(norm(below))
+            out[li] = sum(parts) / len(parts)
+        return out
+
+    @torch.no_grad()
     def sync(self, cache, g):
         """O central oscila; o satélite aprende quem responde em fase."""
+        if self.mix == "4sat":
+            self.sync_lateral(cache)
         if self.feedback != "sync":
             return
         m = self.model
@@ -116,6 +161,8 @@ def sat_step(model, sat, x, y, args, st, consolidate, sync, g):
     if sync:
         sat.sync(cache, g)
     sig = sat.deltas(cache, y, args.span, args.beta, args.K)
+    if sat.mix == "4sat":
+        sig = sat.mixed(cache, sig)
     layers = model.layers
     g_b = [neuron_mean(s) for s in sig]
     g_g = [
@@ -143,7 +190,7 @@ def run(args, frac, feedback, device):
     train, test = data.train.to(device), data.test.to(device)
     g_data = make_generator(args.seed, STREAM_DATA)
     g = make_generator(args.seed, STREAM_SAT, device)
-    sat = Satellites(model, frac, feedback, g, lam=args.lam, sigma=args.sigma)
+    sat = Satellites(model, frac, feedback, g, lam=args.lam, sigma=args.sigma, mix=args.mix)
     sizes = [layer.weight.shape[0] for layer in model.layers]
     st = {
         "adam_b": VecAdam(sizes, device),
@@ -151,6 +198,8 @@ def run(args, frac, feedback, device):
         "opt_w": torch.optim.Adam([layer.weight for layer in model.layers], args.lr),
     }
     tag = f"satélites {feedback}, escuta {frac:g}, pesos a cada {args.consolidate}"
+    if args.mix == "4sat":
+        tag += ", 4 (cima, 2 laterais, baixo)"
     out, step = [], 0
     for ep in range(args.epochs):
         torch.cuda.synchronize(device)
@@ -178,6 +227,12 @@ def main():
     p.add_argument("--channels", type=int, nargs="+", default=[32, 64, 128])
     p.add_argument("--listen", type=float, nargs="+", default=[1.0, 0.5, 0.25])
     p.add_argument("--feedback", nargs="+", default=["sync"], choices=["sync", "fixed"])
+    p.add_argument(
+        "--mix",
+        default="up",
+        choices=["up", "4sat"],
+        help="4sat: 1 de cima, 2 laterais, 1 de baixo",
+    )
     p.add_argument("--consolidate", type=int, default=10, help="pesos a cada N lotes; 0 = nunca")
     p.add_argument("--sync-every", type=int, default=10, help="satélites aprendem a cada M lotes")
     p.add_argument("--lam", type=float, default=0.1)
