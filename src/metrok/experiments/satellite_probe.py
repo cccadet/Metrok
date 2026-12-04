@@ -13,6 +13,9 @@ tende aos pesos de ida sem copiá-los.
 
 `--listen f`: fração dos neurônios de cima que cada central escuta (somando seus S satélites).
 `--feedback fixed`: B aleatório e fixo (controle, como o DFA mas só entre vizinhos).
+`--groups G`: escuta esparsa de verdade. Os canais de cada camada são divididos em G grupos e cada
+central escuta só o grupo correspondente de cima (1/G dos neurônios); a volta vira uma convolução em
+grupos e custa 1/G. A densa da saída (10 neurônios) continua escutando todos.
 `--mix 4sat`: 4 satélites por central: 1 escuta a camada de cima, 2 escutam vizinhos da mesma
 camada que oscilam em fase com ele, 1 escuta a dissonância das entradas (camada de baixo).
 
@@ -43,11 +46,19 @@ def listen_mask(w: torch.Tensor, frac: float, g: torch.Generator) -> torch.Tenso
     return keep.to(w.dtype).view(c_up, c_low, *[1] * (w.dim() - 2))
 
 
+def diag_blocks(w: torch.Tensor, G: int) -> torch.Tensor:
+    """Os blocos da diagonal de W (C_cima, C_baixo, k, k) em G grupos, na forma de pesos de uma
+    convolução em grupos: (C_cima, C_baixo/G, k, k). O grupo g de cima liga só ao grupo g de baixo."""
+    c_up, c_low = w.shape[:2]
+    blocks = w.view(G, c_up // G, G, c_low // G, *w.shape[2:])
+    return torch.cat([blocks[i, :, i] for i in range(G)])
+
+
 class Satellites:
-    def __init__(self, model, frac, feedback, g, lam=0.1, sigma=0.05, mix="up"):
+    def __init__(self, model, frac, feedback, g, lam=0.1, sigma=0.05, mix="up", groups=1):
         self.model, self.feedback, self.lam, self.sigma = model, feedback, lam, sigma
         self.mix = mix
-        self.B, self.mask = {}, {}
+        self.B, self.mask, self.G = {}, {}, {}
         # escuta lateral (mesma camada): quem costuma estar em fase com o central, por canal
         self.L = [
             torch.zeros(layer.weight.shape[0], layer.weight.shape[0], device=layer.weight.device)
@@ -55,6 +66,19 @@ class Satellites:
         ]
         for h in range(1, len(model.layers)):  # pesos de escuta da camada h-1 para a h
             w = model.layers[h].weight
+            G = (
+                groups
+                if w.dim() == 4 and w.shape[0] % groups == 0 and w.shape[1] % groups == 0
+                else 1
+            )
+            self.G[h] = G
+            if G > 1:
+                # escuta esparsa de verdade: cada central escuta só o seu grupo de cima (1/G),
+                # e a volta é uma convolução em grupos (custo / G)
+                shape = (w.shape[0], w.shape[1] // G, *w.shape[2:])
+                self.mask[h] = None
+                self.B[h] = torch.randn(shape, generator=g, device=w.device) * w.std().item()
+                continue
             if w.dim() == 2 and model.layers[h - 1].weight.dim() == 4:
                 # densa depois de conv: a escuta é por canal, repetida no espaço
                 c_low = model.layers[h - 1].weight.shape[0]
@@ -80,7 +104,14 @@ class Satellites:
             a = cache.acts[h]
             diff = _phase_diff(th_up, d_up)
             shape2 = torch.Size((2 * a.shape[0], *a.shape[1:]))
-            t = m.transpose(h, diff, shape2, weight=self.B[h])
+            G = self.G[h]
+            if G > 1:
+                layer = m.layers[h]
+                t = nn_grad.conv2d_input(
+                    shape2, self.B[h], diff, layer.stride, layer.padding, layer.dilation, G
+                )
+            else:
+                t = m.transpose(h, diff, shape2, weight=self.B[h])
             th, d_th = _phase_drive(a, t, span, K)
             d_th = d_th * m.derivative(h, cache)
             out[h - 1] = d_th
@@ -140,19 +171,23 @@ class Satellites:
                 corr = dz.T @ m._input_for(layer, xi) / n
             else:
                 corr = (
-                    nn_grad.conv2d_weight(xi, layer.weight.shape, dz, layer.stride, layer.padding)
+                    nn_grad.conv2d_weight(
+                        xi, B.shape, dz, layer.stride, layer.padding, layer.dilation, self.G[h]
+                    )
                     / n
                 )
             corr = corr / self.sigma**2
-            B.mul_(1 - self.lam).add_(corr * self.mask[h], alpha=self.lam)
+            if self.mask[h] is not None:
+                corr = corr * self.mask[h]
+            B.mul_(1 - self.lam).add_(corr, alpha=self.lam)
 
     def alignment(self) -> list[float]:
-        return [
-            F.cosine_similarity(
-                (self.model.layers[h].weight * self.mask[h]).flatten(), B.flatten(), 0
-            ).item()
-            for h, B in sorted(self.B.items())
-        ]
+        out = []
+        for h, B in sorted(self.B.items()):
+            w = self.model.layers[h].weight
+            ref = diag_blocks(w, self.G[h]) if self.G[h] > 1 else w * self.mask[h]
+            out.append(F.cosine_similarity(ref.flatten(), B.flatten(), 0).item())
+        return out
 
 
 @torch.no_grad()
@@ -190,7 +225,9 @@ def run(args, frac, feedback, device):
     train, test = data.train.to(device), data.test.to(device)
     g_data = make_generator(args.seed, STREAM_DATA)
     g = make_generator(args.seed, STREAM_SAT, device)
-    sat = Satellites(model, frac, feedback, g, lam=args.lam, sigma=args.sigma, mix=args.mix)
+    sat = Satellites(
+        model, frac, feedback, g, lam=args.lam, sigma=args.sigma, mix=args.mix, groups=args.groups
+    )
     sizes = [layer.weight.shape[0] for layer in model.layers]
     st = {
         "adam_b": VecAdam(sizes, device),
@@ -200,6 +237,8 @@ def run(args, frac, feedback, device):
     tag = f"satélites {feedback}, escuta {frac:g}, pesos a cada {args.consolidate}"
     if args.mix == "4sat":
         tag += ", 4 (cima, 2 laterais, baixo)"
+    if args.groups > 1:
+        tag = f"satélites {feedback}, escuta em {args.groups} grupos (1/{args.groups})"
     out, step = [], 0
     for ep in range(args.epochs):
         torch.cuda.synchronize(device)
@@ -227,6 +266,7 @@ def main():
     p.add_argument("--channels", type=int, nargs="+", default=[32, 64, 128])
     p.add_argument("--listen", type=float, nargs="+", default=[1.0, 0.5, 0.25])
     p.add_argument("--feedback", nargs="+", default=["sync"], choices=["sync", "fixed"])
+    p.add_argument("--groups", type=int, default=1, help="escuta esparsa real: G grupos")
     p.add_argument(
         "--mix",
         default="up",
