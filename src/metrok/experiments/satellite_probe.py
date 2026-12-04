@@ -91,6 +91,7 @@ class Satellites:
         self.model, self.feedback, self.lam, self.sigma = model, feedback, lam, sigma
         self.mix, self.impl = mix, impl
         self.dense_listen, self.solo_n, self.solo_pos = "noise", 2048, 0
+        self.conv_listen, self.backward = "sync", "phase"
         self.B, self.mask, self.G = {}, {}, {}
         # escuta lateral (mesma camada): quem costuma estar em fase com o central, por canal
         self.L = [
@@ -135,14 +136,20 @@ class Satellites:
         th_up, d_up = th_out, out[-1]
         for h in range(n - 1, 0, -1):
             a = cache.acts[h]
-            diff = _phase_diff(th_up, d_up)
-            shape2 = torch.Size((2 * a.shape[0], *a.shape[1:]))
             G = self.G[h]
-            if G > 1:
-                t = grouped_input(shape2, self.B[h], diff, m.layers[h], G, self.impl)
+            if self.backward == "linear":
+                # ablação: sem seno e cosseno, a dissonância desce linear (Δθ ≈ K·Bᵀ·Δθ_cima)
+                sig, shp = d_up, a.shape
             else:
-                t = m.transpose(h, diff, shape2, weight=self.B[h])
-            th, d_th = _phase_drive(a, t, span, K)
+                sig, shp = _phase_diff(th_up, d_up), torch.Size((2 * a.shape[0], *a.shape[1:]))
+            if G > 1:
+                t = grouped_input(shp, self.B[h], sig, m.layers[h], G, self.impl)
+            else:
+                t = m.transpose(h, sig, shp, weight=self.B[h])
+            if self.backward == "linear":
+                th, d_th = None, K * t
+            else:
+                th, d_th = _phase_drive(a, t, span, K)
             d_th = d_th * m.derivative(h, cache)
             out[h - 1] = d_th
             th_up, d_up = th, d_th
@@ -210,6 +217,15 @@ class Satellites:
             B.mul_(1 - self.lam).add_(corr, alpha=self.lam)
 
     @torch.no_grad()
+    def oracle_conv(self):
+        """Ablação: a escuta das convoluções é exatamente W (nos blocos/máscara), sem aprender."""
+        for h, B in self.B.items():
+            w = self.model.layers[h].weight
+            if w.dim() != 4:
+                continue
+            B.copy_(diag_blocks(w, self.G[h]) if self.G[h] > 1 else w * self.mask[h])
+
+    @torch.no_grad()
     def listen_dense(self, h, B, layer):
         """Escuta da camada densa.
 
@@ -239,7 +255,9 @@ class Satellites:
 @torch.no_grad()
 def sat_step(model, sat, x, y, args, st, consolidate, sync, g):
     cache = model.forward_cache(x)
-    if sync:
+    if sat.conv_listen == "oracle":
+        sat.oracle_conv()
+    elif sync:
         sat.sync(cache, g)
     if sat.dense_listen != "noise":
         for h, B in sat.B.items():
@@ -288,6 +306,7 @@ def run(args, frac, feedback, device):
         impl=args.impl,
     )
     sat.dense_listen, sat.solo_n = args.dense_listen, args.solo_n
+    sat.conv_listen, sat.backward = args.conv_listen, args.backward
     sizes = [layer.weight.shape[0] for layer in model.layers]
     st = {
         "adam_b": VecAdam(sizes, device),
@@ -301,6 +320,10 @@ def run(args, frac, feedback, device):
         tag = f"satélites {feedback}, escuta em {args.groups} grupos (1/{args.groups})"
     if args.dense_listen != "noise":
         tag += f", densa: {args.dense_listen}"
+    if args.conv_listen != "sync":
+        tag += f", conv: {args.conv_listen}"
+    if args.backward != "phase":
+        tag += f", volta {args.backward}"
     tag += f", lr neurônio {args.lr_neuron:g}" + (" cos" if args.decay == "cos" else "")
     total = args.epochs * math.ceil(len(train) / args.batch_size)
     args.lr_neuron_now = args.lr_neuron
@@ -338,6 +361,8 @@ def main():
     p.add_argument("--listen", type=float, nargs="+", default=[1.0, 0.5, 0.25])
     p.add_argument("--feedback", nargs="+", default=["sync"], choices=["sync", "fixed"])
     p.add_argument("--groups", type=int, default=1, help="escuta esparsa real: G grupos")
+    p.add_argument("--conv-listen", default="sync", choices=["sync", "oracle"])
+    p.add_argument("--backward", default="phase", choices=["phase", "linear"])
     p.add_argument("--dense-listen", default="noise", choices=["noise", "solo", "oracle"])
     p.add_argument(
         "--solo-n", type=int, default=2048, help="centrais que oscilam sozinhos por lote"

@@ -158,7 +158,7 @@ def main():
     p.add_argument(
         "--consolidate",
         type=int,
-        nargs="+",
+        nargs="*",
         default=[0, 100, 10, 1],
         help="N; 0 = nunca; -1 = controle: backprop com ganho e limiar",
     )
