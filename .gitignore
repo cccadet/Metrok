@@ -3,9 +3,9 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .ruff_cache/
-data/
-runs/
-mlruns/
-mlflow.db
-checkpoints/
+/data/
+/runs/
+/mlruns/
+/mlflow.db
+/checkpoints/
 *.pt
