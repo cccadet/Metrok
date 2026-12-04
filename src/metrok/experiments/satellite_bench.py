@@ -44,7 +44,7 @@ def main():
     torch.backends.cudnn.deterministic = a.deterministic
     torch.backends.cudnn.benchmark = False
     dev = torch.device("cuda")
-    args = argparse.Namespace(span=0.1, beta=0.5, K=1.0, lr_neuron=1e-2)
+    args = argparse.Namespace(span=0.1, beta=0.5, K=1.0, lr_neuron=1e-2, lr_neuron_now=1e-2)
     x = torch.randn(a.batch_size, 3, 32, 32, device=dev)
     y = torch.randint(0, 10, (a.batch_size,), device=dev)
     print(f"{'canais':<16} {'versão':<28} {'ms/passo':>9} {'× bp':>6} {'MB/passo':>9} {'× bp':>6}")

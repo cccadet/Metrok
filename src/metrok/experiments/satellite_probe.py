@@ -263,8 +263,8 @@ def sat_step(model, sat, x, y, args, st, consolidate, sync, g):
         st["opt_w"].step()
         st["opt_w"].zero_grad(set_to_none=True)
     for layer, db, dg in zip(layers, d_b, d_g):
-        layer.bias -= args.lr_neuron * db
-        layer.weight *= (1 - args.lr_neuron * dg).view(-1, *[1] * (layer.weight.dim() - 1))
+        layer.bias -= args.lr_neuron_now * db
+        layer.weight *= (1 - args.lr_neuron_now * dg).view(-1, *[1] * (layer.weight.dim() - 1))
 
 
 def run(args, frac, feedback, device):
@@ -300,11 +300,19 @@ def run(args, frac, feedback, device):
         tag = f"satélites {feedback}, escuta em {args.groups} grupos (1/{args.groups})"
     if args.dense_listen != "noise":
         tag += f", densa: {args.dense_listen}"
+    tag += f", lr neurônio {args.lr_neuron:g}" + (" cos" if args.decay == "cos" else "")
+    total = args.epochs * math.ceil(len(train) / args.batch_size)
+    args.lr_neuron_now = args.lr_neuron
     out, step = [], 0
     for ep in range(args.epochs):
         torch.cuda.synchronize(device)
         t0 = time.perf_counter()
         for x, y in batches(train, args.batch_size, g_data):
+            if args.decay == "cos":  # ganho, limiar e pesos decaem juntos até 0
+                mult = 0.5 * (1 + math.cos(math.pi * step / total))
+                args.lr_neuron_now = args.lr_neuron * mult
+                for group in st["opt_w"].param_groups:
+                    group["lr"] = args.lr * mult
             cons = args.consolidate > 0 and step % args.consolidate == 0
             sync = step % args.sync_every == 0
             sat_step(model, sat, x, y, args, st, cons, sync, g)
@@ -347,6 +355,9 @@ def main():
     p.add_argument("--sigma", type=float, default=0.05)
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--lr-neuron", type=float, default=1e-2)
+    p.add_argument(
+        "--decay", default="none", choices=["none", "cos"], help="passo ao longo do treino"
+    )
     p.add_argument("--span", type=float, default=0.1)
     p.add_argument("--beta", type=float, default=0.5)
     p.add_argument("--K", type=float, default=1.0)
