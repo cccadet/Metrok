@@ -2,6 +2,85 @@
 
 2026-12-03 · cópia do Claude Doc original: https://claude.ai/artifact/H2KvyJ3tL6ToUccjcZwYw6
 
+## Status em 2026-12-04
+
+O texto do plano, a partir de "Hipótese", é o original. Esta seção resume onde estamos. Detalhes
+de implementação e números completos estão no `CLAUDE.md` e no MLflow (`uv run mlflow ui`).
+
+### Etapas
+
+| Etapa | Situação | Resultado |
+|---|---|---|
+| 0 — XOR e espirais | Portão passa (V1, V3) | XOR com 2 escondidos (com 8, o `readout` sozinho já resolve) |
+| 1 — MLP no MNIST | Portão passa (3 seeds, 20 épocas) | Total V1 97,75 ± 0,16; V3 97,52; V2 97,37; DFA 97,25; backprop 97,63; V4 quebra (89,6) |
+| 2 — CNN no CIFAR-10 | Só exploratória (1 seed, 10 épocas); rodada oficial interrompida | Total V1 59,1; V3 58,9; DFA 50,5; backprop 55,6; DFA abaixo do `readout` na 1ª época |
+| 3 — ResNet-18 | Não começou | — |
+
+![Etapa 1](../reports/stage1_e20.png)
+
+![Etapa 2 exploratória](../reports/stage2_e10.png)
+
+### Desvios do plano que a regra precisou para funcionar
+
+- **Sinal invertido:** a fase é codificada ao contrário da ativação (0 = ligado), então ΔW leva o
+  sinal trocado em relação à fórmula do plano.
+- **β:** a saída é empurrada só uma fração (0,1) do caminho até o alvo. Com o alvo preso por
+  inteiro, uma saída totalmente errada vai a π e sin(π) = 0 apaga a atualização.
+- **τ adaptativo** (percentil por camada): o τ fixo travava a V2.
+- **span = 0,1:** fases em [0; 0,1π] em vez de [0, π]. Com [0, π], o fator cos(θ_k − θ_i) do
+  acoplamento troca de sinal e todas as variantes ficaram abaixo do `readout` no MNIST.
+- **mobility:** o drive de cada neurônio é multiplicado por f'(z). Sem isso o sinal se perde na
+  tanh saturada.
+- **T = 4 a 8** passos por relaxação.
+
+### O que aprendemos
+
+- **A regra, do jeito que funciona, é uma regra da cadeia cara.** Com span pequeno e mobility, a
+  dinâmica fica no regime linear e o ΔW tem cosseno 0,9 a 1,0 com o gradiente do backprop, como no
+  Equilibrium Propagation. Os ajustes que fizeram a regra funcionar foram escolhidos pelo
+  alinhamento com o gradiente, o que puxa o desenho para o backprop por construção.
+- **Custo:** ~7× o backprop por época no MNIST e ~11× na CNN (23 s contra 2 s). Cada lote faz
+  2 relaxações × T passos, com acoplamento de cima e de baixo e seno e cosseno juntos (canais em
+  dobro).
+- **Memória:** 2,5 a 3,7× a do backprop por passo. A regra guarda as ativações, como o backprop, e
+  ainda θ livre e θ empurrada de todas as camadas. Uma versão em streaming (fases no lugar, liberar
+  cada camada depois de usada) no máximo empataria com o backprop. Do jeito que está, o portão de
+  memória da etapa 3 não passa.
+
+### Exploração nova: ajuste por ruído dirigido (`experiments/noise_probe.py`)
+
+Objetivo: fugir da relaxação e do gradiente. Ajustar uma vez só, com ruído, só nos neurônios que
+mais precisam, e manter o ajuste se um forward de teste mostrar que a perda caiu. CIFAR-10, CNN da
+etapa 2, 1 seed, 1 neurônio por camada por lote, ruído 0,5 × a escala dos pesos.
+
+| Versão | Teste em 50 épocas (pico) | Tempo × backprop |
+|---|---|---|
+| Backprop (Adam) | 55,2% (57,6%) | 1,0 |
+| Dissonância por projeção fixa, teste no mesmo lote | 22,8% (25,1%) | ~2,1 |
+| Acaso, teste no mesmo lote | 18,6% (23,9%) | ~0,8 |
+| Caminho de culpa (dissonância só pelo neurônio escolhido), com sinal, teste em outro lote | 17,9% (21,0%) | 1,9 |
+| Dissonância por todas as conexões, com sinal, ajuste só no mais dissonante | 21,1% (23,3%) | 2,5 |
+| Acaso, teste em outro lote | 18,2% (21,3%) | 1,1 |
+
+- Todas as versões com ruído param em ~20% e depois pioram.
+- **O gargalo é a direção nos pesos, não a escolha do neurônio.** Saber qual neurônio mexer e para
+  que lado ele deve ir não diz como mexer nos pesos dele (até 1.152 por filtro). Um ruído
+  aleatório nesse espaço melhora muito pouco por passo, a limitação conhecida do aprendizado por
+  perturbação.
+- **O teste quase não filtra.** Com ruído e sinal trocado, um dos dois lados quase sempre melhora
+  qualquer lote, então os ajustes são aceitos em ~90% das vezes e o ruído se acumula.
+- **O caminho de culpa perde o sinal.** Nas duas primeiras camadas, o sinal que ele dá concorda
+  com o gradiente verdadeiro em 40 a 62% das vezes. Com a dissonância descendo por todas as
+  conexões, a concordância vai a 91 a 99%.
+
+### Próximo passo em discussão
+
+Dar a direção sem ruído: ΔW = sinal da dissonância do neurônio × atividade de entrada a_j, uma vez
+só (sem relaxação) e só nos neurônios mais dissonantes. É a fórmula do plano, local, sem T passos.
+Com a dissonância descendo completa, fica perto do meProp (Sun et al., 2017, backprop só nos k
+maiores componentes). A novidade possível está na combinação: culpa pela fase, passada única e
+atualização seletiva.
+
 ## Hipótese
 
 Uma rede profunda pode aprender sem backprop se cada neurônio for tratado como um metrônomo e o
