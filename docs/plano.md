@@ -287,11 +287,32 @@ Tempo e memória por passo (lote 128; × backprop):
 - **Na rede larga a acurácia ainda não acompanha** (38–45% contra 56%). O gargalo visível é a escuta
   da camada densa da saída, que a sincronia aprende devagar com 8.192 entradas.
 
+**Escuta em grupos sem a convolução em grupos do cudnn (`--impl split`, o padrão).** A volta vira G
+convoluções comuns, uma por grupo, com C/G canais cada: as mesmas contas (diferença ~1e-6), mas
+com os algoritmos de convolução comum, que são estáveis. Por passo, × backprop (tempo / memória):
+
+| Canais | Escuta | cudnn livre: split / grouped | cudnn determinístico: split / grouped |
+|---|---|---|---|
+| 32-64-128 | 1/8 | 1,44 / 1,38 tempo; 3,34 memória | 1,86 / 1,96 tempo; 3,34 / 7,07 memória |
+| 128-256-512 | 1/8 | 1,18 / 1,12 tempo; 3,45 memória | 1,41 / 1,45 tempo; 3,45 / 7,54 memória |
+| 256-512-1024 | 1/4 | 0,83 / 0,86 tempo; 0,90 memória | **1,00** / 1,76 tempo; **0,95** / 1,95 memória |
+| 256-512-1024 | 1/8 | **0,77** / 0,77 tempo; 0,90 memória | **0,74** / 0,76 tempo; **0,90** / 0,90 memória |
+
+Época de treino real na rede larga (determinístico, como no treino): backprop ~70 s; satélites
+1/4 = 65 s (0,93×); **1/8 = 49 s (0,70×)**. Acurácia idêntica à da versão em grupos.
+
+- Com o split, o custo fica estável: na rede larga com 1/8, 30% mais rápido e 10% menos memória
+  que o backprop, no treino de verdade.
+- Na rede pequena e na média os satélites continuam mais caros. O piso é o mesmo do backprop
+  (forward + gradiente dos pesos a cada lote); a escuta esparsa só reduz a volta, e a volta leva
+  seno e cosseno (lote dobrado). A memória extra nas redes menores vem das fases guardadas.
+
 ### Próximo passo em discussão
 
 Os satélites são a parte mais nova até aqui: retorno separado, aprendido por sincronia, que pode
-ser esparso. Falta: fazer a escuta da camada densa aprender mais rápido na rede larga, um kernel
-de escuta esparsa que não dependa da escolha do cudnn, e confirmar com 3 seeds.
+ser esparso, e na rede larga já roda mais rápido e com menos memória que o backprop. Falta: fazer a
+escuta da camada densa aprender mais rápido na rede larga (a acurácia ainda fica em ~40% contra
+56%) e confirmar com 3 seeds.
 
 ## Hipótese
 

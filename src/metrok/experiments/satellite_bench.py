@@ -36,6 +36,7 @@ def main():
     p.add_argument("--widths", type=int, nargs="+", default=[1, 4, 8], help="× (32, 64, 128)")
     p.add_argument("--groups", type=int, nargs="+", default=[1, 2, 4, 8])
     p.add_argument("--batch-size", type=int, default=128)
+    p.add_argument("--impl", nargs="+", default=["split", "grouped"])
     p.add_argument(
         "--deterministic", action="store_true", help="cudnn determinístico, como no treino"
     )
@@ -46,7 +47,7 @@ def main():
     args = argparse.Namespace(span=0.1, beta=0.5, K=1.0, lr_neuron=1e-2)
     x = torch.randn(a.batch_size, 3, 32, 32, device=dev)
     y = torch.randint(0, 10, (a.batch_size,), device=dev)
-    print(f"{'canais':<16} {'versão':<22} {'ms/passo':>9} {'× bp':>6} {'MB/passo':>9} {'× bp':>6}")
+    print(f"{'canais':<16} {'versão':<28} {'ms/passo':>9} {'× bp':>6} {'MB/passo':>9} {'× bp':>6}")
     for wmul in a.widths:
         ch = tuple(c * wmul for c in (32, 64, 128))
         model = SmallCNN(ch).to(dev)
@@ -60,10 +61,10 @@ def main():
         t_bp, m_bp = measure(bp, dev)
         opt.zero_grad(set_to_none=True)
         name = "-".join(map(str, ch))
-        print(f"{name:<16} {'backprop':<22} {t_bp:9.1f} {1:6.2f} {m_bp:9.1f} {1:6.2f}")
+        print(f"{name:<16} {'backprop':<28} {t_bp:9.1f} {1:6.2f} {m_bp:9.1f} {1:6.2f}")
         g = torch.Generator(dev).manual_seed(0)
-        for G in a.groups:
-            sat = Satellites(model, 1.0, "sync", g, groups=G)
+        for G, impl in [(G, i) for G in a.groups for i in a.impl if G > 1 or i == a.impl[0]]:
+            sat = Satellites(model, 1.0, "sync", g, groups=G, impl=impl)
             sizes = [layer.weight.shape[0] for layer in model.layers]
             st = {
                 "adam_b": VecAdam(sizes, dev),
@@ -77,8 +78,8 @@ def main():
                 counter[0] += 1
 
             t, m = measure(step, dev)
-            label = "satélites, escuta toda" if G == 1 else f"satélites, 1/{G}"
-            print(f"{'':<16} {label:<22} {t:9.1f} {t / t_bp:6.2f} {m:9.1f} {m / m_bp:6.2f}")
+            label = "satélites, escuta toda" if G == 1 else f"satélites, 1/{G} {impl}"
+            print(f"{'':<16} {label:<28} {t:9.1f} {t / t_bp:6.2f} {m:9.1f} {m / m_bp:6.2f}")
         del model, opt
         torch.cuda.empty_cache()
 

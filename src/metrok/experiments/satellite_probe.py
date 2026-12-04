@@ -54,10 +54,42 @@ def diag_blocks(w: torch.Tensor, G: int) -> torch.Tensor:
     return torch.cat([blocks[i, :, i] for i in range(G)])
 
 
+def grouped_input(shape, w, g, layer, G: int, impl: str) -> torch.Tensor:
+    """Volta da escuta em G grupos: o grupo i de cima chega só ao grupo i de baixo.
+
+    impl "grouped": uma convolução em grupos do cudnn (algoritmos mal otimizados, custo instável).
+    impl "split": G convoluções comuns, uma por grupo, com C/G canais cada (custo C²/G estável)."""
+    if impl == "grouped":
+        return nn_grad.conv2d_input(shape, w, g, layer.stride, layer.padding, layer.dilation, G)
+    c_low = shape[1] // G
+    sub = torch.Size((shape[0], c_low, *shape[2:]))
+    parts = [
+        nn_grad.conv2d_input(sub, wi, gi.contiguous(), layer.stride, layer.padding, layer.dilation)
+        for wi, gi in zip(w.chunk(G), g.chunk(G, 1))
+    ]
+    return torch.cat(parts, 1)
+
+
+def grouped_weight(x, wshape, dz, layer, G: int, impl: str) -> torch.Tensor:
+    """Correlação ⟨Δz ⊗ ξ⟩ só dentro de cada grupo (forma da escuta em grupos)."""
+    if impl == "grouped":
+        return nn_grad.conv2d_weight(x, wshape, dz, layer.stride, layer.padding, layer.dilation, G)
+    sub = (wshape[0] // G, *wshape[1:])
+    parts = [
+        nn_grad.conv2d_weight(
+            xi.contiguous(), sub, di.contiguous(), layer.stride, layer.padding, layer.dilation
+        )
+        for xi, di in zip(x.chunk(G, 1), dz.chunk(G, 1))
+    ]
+    return torch.cat(parts)
+
+
 class Satellites:
-    def __init__(self, model, frac, feedback, g, lam=0.1, sigma=0.05, mix="up", groups=1):
+    def __init__(
+        self, model, frac, feedback, g, lam=0.1, sigma=0.05, mix="up", groups=1, impl="split"
+    ):
         self.model, self.feedback, self.lam, self.sigma = model, feedback, lam, sigma
-        self.mix = mix
+        self.mix, self.impl = mix, impl
         self.B, self.mask, self.G = {}, {}, {}
         # escuta lateral (mesma camada): quem costuma estar em fase com o central, por canal
         self.L = [
@@ -106,10 +138,7 @@ class Satellites:
             shape2 = torch.Size((2 * a.shape[0], *a.shape[1:]))
             G = self.G[h]
             if G > 1:
-                layer = m.layers[h]
-                t = nn_grad.conv2d_input(
-                    shape2, self.B[h], diff, layer.stride, layer.padding, layer.dilation, G
-                )
+                t = grouped_input(shape2, self.B[h], diff, m.layers[h], G, self.impl)
             else:
                 t = m.transpose(h, diff, shape2, weight=self.B[h])
             th, d_th = _phase_drive(a, t, span, K)
@@ -170,12 +199,7 @@ class Satellites:
             if isinstance(layer, torch.nn.Linear):
                 corr = dz.T @ m._input_for(layer, xi) / n
             else:
-                corr = (
-                    nn_grad.conv2d_weight(
-                        xi, B.shape, dz, layer.stride, layer.padding, layer.dilation, self.G[h]
-                    )
-                    / n
-                )
+                corr = grouped_weight(xi, B.shape, dz, layer, self.G[h], self.impl) / n
             corr = corr / self.sigma**2
             if self.mask[h] is not None:
                 corr = corr * self.mask[h]
@@ -226,7 +250,15 @@ def run(args, frac, feedback, device):
     g_data = make_generator(args.seed, STREAM_DATA)
     g = make_generator(args.seed, STREAM_SAT, device)
     sat = Satellites(
-        model, frac, feedback, g, lam=args.lam, sigma=args.sigma, mix=args.mix, groups=args.groups
+        model,
+        frac,
+        feedback,
+        g,
+        lam=args.lam,
+        sigma=args.sigma,
+        mix=args.mix,
+        groups=args.groups,
+        impl=args.impl,
     )
     sizes = [layer.weight.shape[0] for layer in model.layers]
     st = {
@@ -267,6 +299,9 @@ def main():
     p.add_argument("--listen", type=float, nargs="+", default=[1.0, 0.5, 0.25])
     p.add_argument("--feedback", nargs="+", default=["sync"], choices=["sync", "fixed"])
     p.add_argument("--groups", type=int, default=1, help="escuta esparsa real: G grupos")
+    p.add_argument(
+        "--impl", default="split", choices=["split", "grouped"], help="como rodar os grupos"
+    )
     p.add_argument(
         "--mix",
         default="up",
