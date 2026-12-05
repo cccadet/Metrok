@@ -480,6 +480,34 @@ ms por passo (memória do passo em MB):
 - Como na rede larga, a economia cresce quando a conta passa a dominar o passo. A memória fica
   igual à do backprop (a volta manual guarda o mesmo que o autograd), exceto na ×4.
 
+### GPT pequeno no TinyShakespeare: os satélites ficam bem atrás (seed 0)
+
+`experiments/gpt.py`, receita do nanoGPT (`shakespeare_char`: 6 camadas, 6 cabeças, d = 384,
+contexto 256, lote 64, dropout 0,2, AdamW, 5000 iterações), em fp32. Volta manual sem grafo
+(confere com o autograd em fp64, com e sem dropout). Blocos fixos, um por cabeça (G = 6), nas 4
+camadas densas de cada bloco; atenção, LayerNorm, embeddings e saída com volta exata.
+Referência publicada do nanoGPT: melhor validação 1,4697.
+
+| Regra | Melhor validação | Validação final | Treino final | ms/iter | Memória do passo |
+|---|---|---|---|---|---|
+| Backprop (autograd) | **1,4767** (iter. 1750) | 1,7266 | 0,59 | 365 | 3819 MB |
+| Blocos de W exatos (C) | 1,6286 (iter. 5000) | 1,6286 | 1,37 | 325 | 3306 MB |
+| Satélites | 1,6839 (iter. 5000) | 1,6839 | 1,45 | 328 | 3306 MB |
+
+- **O backprop reproduz o benchmark** (1,4767 contra 1,4697).
+- **Os blocos perdem 0,15 (C) e 0,21 (satélites) de validação** em relação ao melhor do backprop.
+  É muito nessa escala. Os satélites aprendem os blocos (cos 0,97–1,00 a partir da iter. 1000)
+  e ficam ~0,06 atrás de C, pelo atraso e ruído da cópia.
+- Os blocos não sobreajustam (treino 1,37–1,45, perto da validação) e ainda melhoravam na
+  iteração 5000, mas o passo já tinha decaído ao mínimo; o backprop chega a 1,48 já na iteração
+  1750.
+- **Custo:** ~10% mais rápido por iteração (com avaliações; 7% no passo puro) e 13% menos memória,
+  mas a memória menor vem do motor manual (a versão manual com Wᵀ completo também fica em ~3,2 GB),
+  não dos blocos.
+- Provável causa da perda: com blocos fixos, o erro de cada cabeça fica no seu grupo do fluxo
+  residual em todas as camadas. A atenção mistura tokens, mas nenhuma camada densa mistura grupos
+  na volta (só o LayerNorm, pouco).
+
 ### Próximo passo em discussão
 
 Os satélites são a parte mais nova até aqui: retorno separado, aprendido por sincronia, que pode
