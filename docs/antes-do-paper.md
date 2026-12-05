@@ -82,3 +82,20 @@ Leitura: a ideia geral "volta esparsa pode ajudar a generalizar" tem precedentes
 SAL), mas não achei a forma específica (blocos fixos de canais, retorno aprendido sem copiar pesos,
 6–7 pontos acima do backprop exato e 30% mais barato). A busca não é exaustiva: antes de escrever,
 ler ssProp, meProp e SAL por inteiro e comparar contra eles no mesmo cenário.
+
+## Atualização após o aumento de dados (2026-12-05)
+
+Com recortes e espelhamento, 3 seeds, 50 épocas: controle 74,0 ± 0,2%, satélites 72,9 ± 0,5%,
+backprop simples 69,6 ± 0,4%. **A vantagem de acurácia era regularização e some.** O paper "volta
+imperfeita generaliza melhor que o gradiente exato" não se sustenta.
+
+O que ainda pode virar texto:
+
+1. **Relatório técnico honesto:** a dissonância de fase reduz à regra da cadeia (span pequeno +
+   mobility), a oscilação não contribui (ablação), e o ganho de volta imperfeita some com aumento
+   de dados. Vale como alerta sobre comparações sem aumento.
+2. **Custo (workshop):** empate de acurácia com ~30% menos tempo por época, sem copiar pesos. Antes,
+   rodar a versão C (pesos exatos em blocos) com aumento: se empatar com os satélites, a contribuição
+   é só a volta esparsa em blocos, que tem precedentes (ssProp, meProp), e os satélites (quase um
+   espelho de pesos, cos 0,98–1,00) não acrescentam.
+3. **Voltar à pergunta original:** um mecanismo em que a oscilação faça diferença de verdade.

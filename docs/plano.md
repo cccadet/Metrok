@@ -385,6 +385,35 @@ Treino mais longo (50 épocas, seed 0): backprop com passo decaindo 56,9% no fim
 - Com a volta imperfeita, a rede decora o treino mais rápido (99–100% contra ~80–88%) *e* generaliza
   melhor. Ainda sem explicação.
 
+### Aumento de dados: a vantagem some (rede larga, 3 seeds, 50 épocas)
+
+Recortes aleatórios (borda de 4 pixels) e espelhamento horizontal só no treino, na GPU, com gerador
+próprio (`--augment`): todas as versões veem os mesmos recortes na mesma seed. Passo decaindo
+(cosseno) em todas. Treino medido em 10 mil imagens sem aumento.
+
+| Versão | Teste no fim (média ± desvio) | Por seed | Treino | s/época |
+|---|---|---|---|---|
+| Controle: backprop com ganho e limiar (lr 1e-2) | **74,0 ± 0,2%** | 73,7 / 74,1 / 74,1 | 77,8% | 72 |
+| Satélites 1/8 (densa por solo, `--consolidate 1`) | 72,9 ± 0,5% | 72,3 / 73,1 / 73,2 | 76,8% | 49 |
+| Backprop simples | 69,6 ± 0,4% | 70,1 / 69,6 / 69,2 | 73,6% | 70 |
+
+Sem aumento, na seed 0 e com 50 épocas: satélites 70,7%, backprop simples 56,9%.
+
+- **A vantagem dos satélites era regularização.** Com aumento, nenhuma versão decora o treino
+  (73–78%, perto do teste) e todas sobem até a última época. Os satélites ficam 1,1 ponto abaixo do
+  controle e 3,3 acima do backprop simples: na prática, empatam com o backprop. A diferença de
+  7–14 pontos sem aumento não se repete.
+- **O que resta é custo:** mesma faixa de acurácia com ~30% menos tempo por época. Mas a economia
+  vem da volta em blocos (1/8), que a versão C (pesos exatos em blocos, sem satélites) também tem.
+  Falta medir C com aumento para saber se os satélites acrescentam alguma coisa.
+- **O controle é instável:** colapsa uma vez em cada seed (época 20, 11 e 14: de ~60% para ~19%) e
+  se recupera conforme o passo decai, terminando em primeiro. O ganho e o limiar com passo 1e-2
+  ajudam no fim mas desestabilizam no meio; os satélites têm quedas menores (10–20 pontos) e o
+  backprop simples nenhuma.
+- Na primeira tentativa os satélites rodaram com `--consolidate 10` (o padrão do script), e não 1
+  como nas referências: 29% na época 10 contra 42% da referência. Rodada descartada; os logs agora
+  gravam o comando completo na 1ª linha.
+
 ### Próximo passo em discussão
 
 Os satélites são a parte mais nova até aqui: retorno separado, aprendido por sincronia, que pode
