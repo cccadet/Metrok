@@ -508,6 +508,25 @@ Referência publicada do nanoGPT: melhor validação 1,4697.
   residual em todas as camadas. A atenção mistura tokens, mas nenhuma camada densa mistura grupos
   na volta (só o LayerNorm, pouco).
 
+### GPT: blocos embaralhados quase não ajudam (seed 0)
+
+`--shuffle`: blocos fixos, mas cada camada sorteia uma vez quais neurônios formam cada grupo, para o
+erro se misturar entre grupos ao subir pela rede.
+
+| Versão | Blocos fixos | Blocos embaralhados |
+|---|---|---|
+| C (blocos de W exatos), melhor validação | 1,6286 | 1,6099 |
+| Satélites, validação na iteração 3000 | 1,7510 | 1,7471 (rodada interrompida aqui) |
+| (backprop, melhor validação) | 1,4767 | — |
+
+- Misturar os grupos melhora só ~0,02 na versão C e ~0,004 nos satélites. **A partição não é a
+  causa principal da perda**; o mais provável é cada neurônio receber só 1/6 do erro.
+- O embaralhamento custa duas cópias com índice por camada e apaga a vantagem de tempo (satélites
+  320,8 ms/iter contra 315,6 do backprop).
+- Teste que separaria "quanto se escuta" de "estrutura" (não rodado): C com G = 2 (escuta 1/2)
+  contra escuta em faixa (o grupo, o anterior e o posterior) com G = 6 (também 1/2). Com escuta de
+  1/2, a volta custa quase o mesmo que a do backprop e o ganho de tempo no GPT some.
+
 ### Próximo passo em discussão
 
 Os satélites são a parte mais nova até aqui: retorno separado, aprendido por sincronia, que pode
