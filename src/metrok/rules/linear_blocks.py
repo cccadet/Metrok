@@ -9,6 +9,11 @@ blocos de c_attn e attn_proj são as próprias cabeças. A volta vira uma multip
 - `blocks-exact`: só os blocos de W.
 - `satellites`: blocos de B, aprendidos por sincronia: ruído ξ na entrada, resposta Δz = W·ξ de
   cima, e B ← (1 − λ)·B + λ·⟨Δz ⊗ ξ⟩/σ² dentro de cada bloco.
+
+`shuffle`: os blocos continuam fixos, mas cada camada sorteia uma vez quais neurônios formam cada
+grupo (uma permutação da entrada e uma da saída, por fatia). Sem isso, o grupo g do fluxo residual
+só recebe erro do grupo g de cima em todas as camadas; com o sorteio, o erro se mistura ao subir
+pela rede, com o mesmo custo (mais duas cópias com índice).
 """
 
 import torch
@@ -18,6 +23,7 @@ from metrok.rules.base import LearningRule, StepStats
 from metrok.seeding import make_generator
 
 STREAM_SAT = 5_000
+STREAM_PERM = 5_500
 MODES = ("exact", "blocks-exact", "satellites")
 
 
@@ -57,11 +63,14 @@ class LinearBlockFeedback(LearningRule):
         lam: float = 0.1,
         sigma: float = 0.05,
         sync_tokens: int = 4096,
+        shuffle: bool = False,
     ):
         assert mode in MODES, mode
         self.mode, self.G, self.sync_every = mode, groups, sync_every
         self.lam, self.sigma, self.sync_tokens = lam, sigma, sync_tokens
-        self.name = mode
+        self.shuffle = shuffle
+        self.name = mode + ("-shuffled" if shuffle else "")
+        self.perm: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}  # (saída, entrada)
         self.B: dict[str, torch.Tensor] = {}
         self.S: dict[str, int] = {}
         self.step = 0
@@ -69,28 +78,49 @@ class LinearBlockFeedback(LearningRule):
     def setup(self, model, seed, device):
         self.step = 0
         self.g = make_generator(seed, STREAM_SAT, device)
+        g_perm = make_generator(seed, STREAM_PERM, device)  # não desloca o B inicial
         for name, lin, S in model.blocked_linears():
             self.S[name] = S
+            w = lin.weight
+            if self.shuffle:
+                out, inp = w.shape
+                chunk = out // S
+                p_out = torch.cat(
+                    [s * chunk + torch.randperm(chunk, generator=g_perm, device=w.device)
+                     for s in range(S)]
+                )  # fmt: skip
+                p_in = torch.randperm(inp, generator=g_perm, device=w.device)
+                self.perm[name] = (p_out, p_in)
             if self.mode == "satellites":
-                w = lin.weight
                 shape = linear_blocks(w, S, self.G).shape
                 self.B[name] = (
                     torch.randn(shape, generator=self.g, device=w.device, dtype=w.dtype)
                     * w.std().item()
                 )
 
+    def _w(self, name, lin) -> torch.Tensor:
+        """W nas coordenadas dos grupos (linhas e colunas permutadas, se `shuffle`)."""
+        if name not in self.perm:
+            return lin.weight
+        p_out, p_in = self.perm[name]
+        return lin.weight[p_out][:, p_in]
+
     def linear_back(self, name, lin, dy):
         if self.mode == "blocks-exact":
-            Bw = linear_blocks(lin.weight, self.S[name], self.G)
+            Bw = linear_blocks(self._w(name, lin), self.S[name], self.G)
         else:
             Bw = self.B[name]
-        return blocks_back(dy, Bw)
+        if name not in self.perm:
+            return blocks_back(dy, Bw)
+        p_out, p_in = self.perm[name]
+        dxp = blocks_back(dy[..., p_out], Bw)
+        return torch.empty_like(dxp).index_copy_(-1, p_in, dxp)
 
     @torch.no_grad()
     def sync(self, model):
         """Os neurônios de baixo oscilam; os satélites aprendem quem responde em fase."""
         for name, lin, S in model.blocked_linears():
-            w = lin.weight
+            w = self._w(name, lin)  # ruído iid: permutar coordenadas não muda a conta
             xi = torch.randn(
                 self.sync_tokens, w.shape[1], generator=self.g, device=w.device, dtype=w.dtype
             )
@@ -122,7 +152,7 @@ class LinearBlockFeedback(LearningRule):
         out = {}
         for name, lin, S in model.blocked_linears():
             if name in self.B:
-                ref = linear_blocks(lin.weight, S, self.G)
+                ref = linear_blocks(self._w(name, lin), S, self.G)
                 cos = F.cosine_similarity(ref.flatten(), self.B[name].flatten(), 0)
                 out[f"sat_cos/{name}"] = cos.item()
         return out
@@ -135,4 +165,5 @@ class LinearBlockFeedback(LearningRule):
             "lam": self.lam,
             "sigma": self.sigma,
             "sync_tokens": self.sync_tokens,
+            "shuffle": self.shuffle,
         }

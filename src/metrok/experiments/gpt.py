@@ -56,6 +56,7 @@ def build_rule(name, args):
         lam=args.lam,
         sigma=args.sigma,
         sync_tokens=args.sync_tokens,
+        shuffle=args.shuffle,
     )
 
 
@@ -118,7 +119,7 @@ def train_one(name, seed, args, device, train_data, val_data, vocab):
             sat = [v for k, v in m.items() if k.startswith("sat_cos")]
             extra = f"  cos(B, W) {min(sat):.2f}–{max(sat):.2f}" if sat else ""
             print(
-                f"  [{name} s{seed}] iter {it}: treino {m['train_loss']:.4f}  "
+                f"  [{rule.name} s{seed}] iter {it}: treino {m['train_loss']:.4f}  "
                 f"validação {m['val_loss']:.4f}  {t_train:.0f} s{extra}",
                 flush=True,
             )
@@ -190,6 +191,7 @@ def main(argv=None):
     p.add_argument("--eval-iters", type=int, default=200, help="lotes na avaliação final")
     p.add_argument("--eval-iters-mid", type=int, default=40, help="lotes nas intermediárias")
     p.add_argument("--groups", type=int, default=6, help="blocos (6 = um por cabeça)")
+    p.add_argument("--shuffle", action="store_true", help="blocos fixos com grupos sorteados")
     p.add_argument("--sync-every", type=int, default=10)
     p.add_argument("--sync-tokens", type=int, default=4096)
     p.add_argument("--lam", type=float, default=0.1)
@@ -210,6 +212,8 @@ def main(argv=None):
     for seed in args.seeds:
         for name in args.rule:
             out = train_one(name, seed, args, device, train_data, val_data, vocab)
+            if args.shuffle and name != "backprop":
+                name = f"{name}-shuffled"
             results.setdefault(name, []).append(out)
             if not args.no_mlflow:
                 import mlflow
