@@ -31,9 +31,16 @@ def linear_blocks(w: torch.Tensor, S: int, G: int) -> torch.Tensor:
 
 
 def blocks_back(dy: torch.Tensor, Bw: torch.Tensor) -> torch.Tensor:
-    """dx = Σ_s blocos(B_s)ᵀ·dy_s, grupo a grupo. dy (..., S·G·o), Bw (S, G, o, i)."""
+    """dx = Σ_s blocos(B_s)ᵀ·dy_s, grupo a grupo. dy (..., S·G·o), Bw (S, G, o, i).
+
+    S = 1: G multiplicações em fatias de coluna de dy (sem copiar dy). S > 1: uma `bmm` em lote
+    (mais rápida quando há muitas fatias pequenas, como q, k, v)."""
     S, G, o, i = Bw.shape
     lead = dy.shape[:-1]
+    if S == 1:
+        d2 = dy.reshape(-1, G * o)
+        parts = [d2[:, g * o : (g + 1) * o] @ Bw[0, g] for g in range(G)]
+        return torch.cat(parts, 1).view(*lead, G * i)
     d = dy.reshape(-1, S, G, o)
     n = d.shape[0]
     # (S·G, n, o) @ (S·G, o, i) -> (S·G, n, i), soma nas fatias
