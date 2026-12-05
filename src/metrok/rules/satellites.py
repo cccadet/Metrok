@@ -33,9 +33,11 @@ class BlockFeedback(LearningRule):
         sync_every: int = 10,
         lam: float = 0.1,
         sigma: float = 0.05,
+        impl: str = "split",
+        sync_batch: int = 32,
     ):
         assert mode in MODES, mode
-        self.mode, self.G = mode, groups
+        self.mode, self.G, self.impl, self.sync_batch = mode, groups, impl, sync_batch
         self.sync_every, self.lam, self.sigma = sync_every, lam, sigma
         self.name = mode
         self.B: dict[str, torch.Tensor] = {}
@@ -61,7 +63,7 @@ class BlockFeedback(LearningRule):
             w = diag_blocks(conv.weight, self.G)
         else:
             w = self.B[name]
-        return grouped_input(input_shape, w, dz, conv, self.G)
+        return grouped_input(input_shape, w, dz, conv, self.G, self.impl)
 
     def _heard(self, conv, in_shape, out_shape) -> torch.Tensor:
         """Por posição do kernel (k, k): em quantas posições de saída ela cai dentro da imagem."""
@@ -85,13 +87,15 @@ class BlockFeedback(LearningRule):
             inputs[f"blocks.{i}.shortcut"] = d["x"]
         for name, conv in model.named_convs():
             a = inputs[name]
-            xi = torch.randn(a.shape, generator=self.g, device=a.device, dtype=a.dtype) * self.sigma
+            # o ruído não depende da atividade: basta a forma, com `sync_batch` imagens
+            shape = (min(self.sync_batch, a.shape[0]), *a.shape[1:])
+            xi = torch.randn(shape, generator=self.g, device=a.device, dtype=a.dtype) * self.sigma
             dz = F.conv2d(xi, conv.weight, None, conv.stride, conv.padding)
             B = self.B[name]
             # soma em lote e posições: divide pelo nº de vezes que cada conexão foi ouvida
             # (lote × posições em que ela não cai na borda de zeros)
             n = dz.shape[0] * self._heard(conv, a.shape, dz.shape)
-            corr = grouped_weight(xi, B.shape, dz, conv, self.G) / (n * self.sigma**2)
+            corr = grouped_weight(xi, B.shape, dz, conv, self.G, self.impl) / (n * self.sigma**2)
             B.mul_(1 - self.lam).add_(corr, alpha=self.lam)
 
     def compute_grads(self, model, x, y):
@@ -125,4 +129,6 @@ class BlockFeedback(LearningRule):
             "sync_every": self.sync_every,
             "lam": self.lam,
             "sigma": self.sigma,
+            "impl": self.impl,
+            "sync_batch": self.sync_batch,
         }

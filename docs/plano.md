@@ -461,6 +461,25 @@ estágios; com a convolução em grupos do cudnn, cai à metade só nos estágio
 - A memória da sincronia (ruído do tamanho da entrada de cada camada) sobe o pico; dá para
   baixar usando parte do lote.
 
+### Etapa 3: ResNet-18 larga, medida de custo (a economia volta com a largura)
+
+`--width k` multiplica os canais por k. Kernel em grupos do cudnn (`--impl grouped`) e sincronia com
+32 imagens de ruído (`--sync-batch 32`; o ruído não depende da atividade, só da forma).
+ms por passo (memória do passo em MB):
+
+| Largura | Lote | Backprop | Blocos de W (C) | Satélites | Satélites × backprop |
+|---|---|---|---|---|---|
+| ×1 | 128 | 84,9 (639) | 74,8 (604) | 76,3 (607) | **−10%** |
+| ×2 | 128 | 223,1 (1241) | 182,2 (1249) | 185,7 (1250) | **−17%** |
+| ×3 | 128 | 451,3 (1922) | 358,9 (1931) | 381,5 (1931) | **−15%** |
+| ×4 | 64 | 416,3 (1738) | 298,3 (1492) | 311,0 (1488) | **−25%** |
+
+- Com `--impl split` (8 convoluções separadas) a economia é menor em toda largura (×1: −2%; ×2: −11%).
+- ×4 com lote 128 não cabe com folga nos 6 GB: o cudnn fica sem área de trabalho e tudo empata
+  (~1080 ms); com split, falta memória. Com lote 64 a economia aparece.
+- Como na rede larga, a economia cresce quando a conta passa a dominar o passo. A memória fica
+  igual à do backprop (a volta manual guarda o mesmo que o autograd), exceto na ×4.
+
 ### Próximo passo em discussão
 
 Os satélites são a parte mais nova até aqui: retorno separado, aprendido por sincronia, que pode

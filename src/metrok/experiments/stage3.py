@@ -44,7 +44,6 @@ from metrok.seeding import (
 )
 from metrok.train import TrainConfig, make_optimizer, train
 
-ARCH = "cifar10_resnet18"
 RULES = ["backprop", *MODES]
 TRAIN = TrainConfig(
     epochs=50,
@@ -61,14 +60,24 @@ def build_rule(name: str, args):
     if name == "backprop":
         return Backprop()
     return BlockFeedback(
-        name, groups=args.groups, sync_every=args.sync_every, lam=args.lam, sigma=args.sigma
+        name,
+        groups=args.groups,
+        sync_every=args.sync_every,
+        lam=args.lam,
+        sigma=args.sigma,
+        impl=args.impl,
+        sync_batch=args.sync_batch,
     )
 
 
-def prepare(seed: int, device):
+def arch(width: int) -> str:
+    return "cifar10_resnet18" if width == 1 else f"cifar10_resnet18x{width}"
+
+
+def prepare(seed: int, device, width: int = 1):
     seed_everything(seed)
-    model = ResNet18()
-    load_shared_init(model, ARCH, seed)
+    model = ResNet18(widths=tuple(c * width for c in (64, 128, 256, 512)))
+    load_shared_init(model, arch(width), seed)
     data = make_cifar10()
     train_split = data.train.to(device)
     test_split = data.test.to(device)
@@ -79,9 +88,11 @@ def prepare(seed: int, device):
 
 def run_one(rule_name: str, seed: int, args, device) -> dict:
     device = torch.device(device)
-    model, train_aug, test_split, train_eval = prepare(seed, device)
+    model, train_aug, test_split, train_eval = prepare(seed, device, args.width)
     rule = build_rule(rule_name, args)
-    cfg = TrainConfig(**{**asdict(TRAIN), "epochs": args.epochs, "lr": args.lr})
+    cfg = TrainConfig(
+        **{**asdict(TRAIN), "epochs": args.epochs, "lr": args.lr, "batch_size": args.batch_size}
+    )
 
     def log_fn(m, epoch):
         if epoch % 5 == 0 or epoch in (1, cfg.epochs):
@@ -109,7 +120,7 @@ def run_one(rule_name: str, seed: int, args, device) -> dict:
     params = {
         "task": "cifar10",
         "seed": seed,
-        "arch": ARCH,
+        "arch": arch(args.width),
         "augment": True,
         "device": str(device),
         **rule.params(),
@@ -124,11 +135,11 @@ def bench(args, device):
     """Tempo e pico de memória por passo (ida + volta + otimizador), sem treinar até o fim."""
     print(f"{'regra':<14} {'ms/passo':>9} {'passo MB':>9}")
     for name in args.rule:
-        model, train_aug, _, _ = prepare(0, device)
+        model, train_aug, _, _ = prepare(0, device, args.width)
         rule = build_rule(name, args)
         rule.setup(model, 0, device)
         opt = make_optimizer("momentum", model.parameters(), 0.01, 5e-4)
-        it = batches(train_aug, 128, make_generator(0, STREAM_DATA))
+        it = batches(train_aug, args.batch_size, make_generator(0, STREAM_DATA))
         model.train()
 
         def step(it=it, rule=rule, opt=opt, model=model):
@@ -159,7 +170,13 @@ def main(argv=None):
     p.add_argument("--seeds", type=int, nargs="+", default=[0])
     p.add_argument("--epochs", type=int, default=TRAIN.epochs)
     p.add_argument("--lr", type=float, default=TRAIN.lr)
+    p.add_argument("--batch-size", type=int, default=TRAIN.batch_size)
     p.add_argument("--groups", type=int, default=8, help="escuta em G blocos (1/G)")
+    p.add_argument("--width", type=int, default=1, help="canais × k (ResNet larga)")
+    p.add_argument(
+        "--impl", default="split", choices=["split", "grouped"], help="kernel da volta em blocos"
+    )
+    p.add_argument("--sync-batch", type=int, default=32, help="imagens de ruído na sincronia")
     p.add_argument("--sync-every", type=int, default=10)
     p.add_argument("--lam", type=float, default=0.1)
     p.add_argument("--sigma", type=float, default=0.05)
@@ -182,7 +199,7 @@ def main(argv=None):
         rows.setdefault(r, []).append(out["summary"])
         if not args.no_mlflow:
             log_mlflow(out, f"resnet18-{r}-s{s}")
-    print(f"\n== ResNet-18 CIFAR-10, aumento de dados, {args.epochs} épocas ==")
+    print(f"\n== ResNet-18 ×{args.width} CIFAR-10, aumento de dados, {args.epochs} épocas ==")
     print(
         f"{'regra':<14} {'teste final (%)':>17} {'treino (%)':>17} {'s/época':>8} {'passo MB':>9}"
     )
