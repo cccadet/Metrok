@@ -30,11 +30,18 @@ import torch
 import torch.nn.functional as F
 from torch.nn import grad as nn_grad
 
+from metrok.data.cifar import augmented
 from metrok.data.toy import Split, batches
 from metrok.experiments.noise_probe import _phase_diff, _phase_drive, build, neuron_mean
 from metrok.experiments.tuning_probe import VecAdam, shape_like
 from metrok.metrics import accuracy
-from metrok.seeding import STREAM_DATA, load_shared_init, make_generator, seed_everything
+from metrok.seeding import (
+    STREAM_AUGMENT,
+    STREAM_DATA,
+    load_shared_init,
+    make_generator,
+    seed_everything,
+)
 
 STREAM_SAT = 5_000
 
@@ -293,6 +300,8 @@ def run(args, frac, feedback, device):
     train, test = data.train.to(device), data.test.to(device)
     train_eval = Split(train.x[:10_000], train.y[:10_000], train.transform)  # sobreajuste
     g_data = make_generator(args.seed, STREAM_DATA)
+    if args.augment:  # train_eval (acima) fica sem aumento
+        train = augmented(train, make_generator(args.seed, STREAM_AUGMENT, device))
     g = make_generator(args.seed, STREAM_SAT, device)
     sat = Satellites(
         model,
@@ -325,6 +334,8 @@ def run(args, frac, feedback, device):
     if args.backward != "phase":
         tag += f", volta {args.backward}"
     tag += f", lr neurônio {args.lr_neuron:g}" + (" cos" if args.decay == "cos" else "")
+    if args.augment:
+        tag += ", aumento"
     total = args.epochs * math.ceil(len(train) / args.batch_size)
     args.lr_neuron_now = args.lr_neuron
     out, step = [], 0
@@ -388,6 +399,7 @@ def main():
     p.add_argument("--span", type=float, default=0.1)
     p.add_argument("--beta", type=float, default=0.5)
     p.add_argument("--K", type=float, default=1.0)
+    p.add_argument("--augment", action="store_true", help="recortes e espelhamento no treino")
     p.add_argument("--epochs", type=int, default=20)
     p.add_argument("--batch-size", type=int, default=128)
     p.add_argument("--seed", type=int, default=0)
