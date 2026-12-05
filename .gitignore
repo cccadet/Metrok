@@ -9,3 +9,4 @@ __pycache__/
 /mlflow.db
 /checkpoints/
 *.pt
+logs/

@@ -21,6 +21,7 @@ STREAM_INIT = 0
 STREAM_DATA = 1_000
 STREAM_FEEDBACK = 2_000
 STREAM_PHASE = 3_000
+STREAM_AUGMENT = 6_000  # 4_000 e 5_000 estão nas sondas
 
 
 def seed_everything(seed: int) -> None:
