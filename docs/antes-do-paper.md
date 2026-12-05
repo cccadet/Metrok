@@ -42,6 +42,18 @@
 Tem um núcleo que pode virar paper. O que decide é a rede larga atingir acurácia perto da do
 backprop sem perder a vantagem de custo, com 3 seeds e bons controles.
 
+## Atualização após a ablação (2026-12-04)
+
+- O ganho **não vem da oscilação** (volta linear dá o mesmo) nem de detalhe de código (nosso código
+  com pesos exatos = backprop, 61,8%). Vem da volta **não ser exatamente Wᵀ**: em blocos (67,6%) ou
+  aprendida por sincronia (69,3%); juntas, 68,3 ± 0,2% (20 épocas) e 70,7% (50 épocas), contra
+  ~61% e 56,9% do backprop.
+- A história do paper muda: o achado é "volta imperfeita/estruturada aprende e generaliza melhor que
+  o gradiente exato, e é mais barata"; os satélites são um jeito de fazer isso sem copiar pesos. A
+  metáfora dos metrônomos foi o caminho, não a causa.
+- Teste decisivo antes de escrever: aumento de dados e ResNet-18 (efeitos de regularização costumam
+  sumir aí), baselines meProp/ssProp/FA, e uma hipótese testada para o porquê.
+
 ## Busca de literatura (2026-12-04): volta esparsa em blocos
 
 A ablação mostrou que o ganho vem da volta esparsa em blocos (cada neurônio recebe o erro só de 1/8

@@ -358,12 +358,41 @@ Treino medido em 10 mil imagens do conjunto de treino.
   satélites. Ablação necessária: backprop com volta exata mas esparsa em blocos (1/8); satélites com
   volta linear (sem seno e cosseno); escuta toda contra 1/8.
 
+### Ablação: de onde vem o ganho (rede larga, seed 0, passo decaindo)
+
+| Rodada | Volta | Oscilação | Teste (20 ép.) | Treino | s/época |
+|---|---|---|---|---|---|
+| Backprop com ganho e limiar (controle, 3 seeds) | exata, completa | — | 61,4 ± 0,8% | 81% | 71 |
+| **G: nosso código, pesos exatos completos, linear** | exata, completa | não | **61,8%** | 80% | 74 |
+| C: pesos exatos em blocos (1/8), linear | exata, em blocos | não | 67,6% | 100% | 42 |
+| B: pesos exatos em blocos (1/8), fase | exata, em blocos | sim | 66,4% | 89% | 48 |
+| D: escuta toda aprendida (sincronia), fase | aprendida (cos 0,98–1,00) | sim | 69,3% | 100% | 115 |
+| A: satélites 1/8, linear | aprendida, em blocos | não | 68,1% | 99% | 43 |
+| Satélites 1/8, fase (3 seeds) | aprendida, em blocos | sim | 68,3 ± 0,2% | 99% | 49 |
+
+Treino mais longo (50 épocas, seed 0): backprop com passo decaindo 56,9% no fim (pico 59,2% na
+época 30, piora depois); **satélites 70,7%** (pico 70,8%), 49 s/época contra 70.
+
+- **G fecha a dúvida de implementação:** com os pesos exatos completos, o nosso código se comporta
+  como o backprop (61,8% contra 61,4%). O ganho não é detalhe de código.
+- **O ganho aparece quando a volta não é exatamente a transposta dos pesos**, de dois jeitos que
+  funcionam sozinhos: restringir a volta a blocos (C, 67,6%) ou usar a escuta aprendida por
+  sincronia, mesmo quase igual aos pesos (D, 69,3%).
+- **A oscilação não contribui:** a volta linear dá o mesmo resultado (A 68,1% contra 68,2%) e é mais
+  barata. Com os pesos exatos em blocos, a fase atrapalha um pouco (66,4% contra 67,6%).
+- **Com mais treino, a vantagem cresce:** o backprop sobreajusta e piora; os satélites seguem
+  subindo.
+- Com a volta imperfeita, a rede decora o treino mais rápido (99–100% contra ~80–88%) *e* generaliza
+  melhor. Ainda sem explicação.
+
 ### Próximo passo em discussão
 
 Os satélites são a parte mais nova até aqui: retorno separado, aprendido por sincronia, que pode
 ser esparso. Na rede larga, com escuta 1/8, densa por solo e passo decaindo, chega a 68,2% contra
 61,4 ± 0,8% do backprop com o mesmo esquema (3 seeds: 68,3 ± 0,2%), 30% mais rápido e com 10% menos
-memória. Falta a ablação (de onde vem o ganho), os baselines do `docs/antes-do-paper.md` e escala.
+memória. A ablação mostrou que o ganho vem da volta não ser exatamente a transposta dos pesos (em
+blocos ou aprendida), e não da oscilação. Falta: aumento de dados, ResNet-18, baselines (meProp,
+ssProp, feedback alignment) e uma explicação do efeito.
 
 ## Hipótese
 
