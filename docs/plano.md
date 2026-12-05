@@ -2,6 +2,26 @@
 
 2026-12-03 · cópia do Claude Doc original: https://claude.ai/artifact/H2KvyJ3tL6ToUccjcZwYw6
 
+## Direção atual (2026-12-05): satélites, não a regra de fase
+
+A partir daqui o objeto de estudo são os **satélites com escuta em blocos**: o erro desce por um
+caminho de volta separado (pesos de escuta B), em que cada neurônio escuta só o seu bloco de 1/8 da
+camada de cima, e B é aprendido por sincronia (ruído e correlação), sem copiar W. A regra de
+dissonância de fase do plano original fica como histórico: funciona (etapas 0–2), mas calcula quase
+a regra da cadeia e custa 7–15× o backprop em tempo e 2,5–3,7× em memória.
+
+Por quê:
+
+- **Custo:** com escuta 1/8, a volta de cada convolução custa 1/8 da do backprop; na rede larga,
+  cada época ficou ~30% mais rápida (49 s contra 70 s), com ~10% menos memória.
+- **Acurácia:** com aumento de dados, 72,9 ± 0,5%, entre o backprop simples (69,6%) e o backprop com
+  ganho e limiar (74,0%). A vantagem de acurácia sem aumento era regularização.
+- **A oscilação não contribui:** a volta linear dá o mesmo resultado (ablação). Daqui em diante os
+  satélites usam volta linear; a fase sai do caminho crítico.
+
+Perguntas em aberto: a economia se mantém na ResNet-18 (etapa 3)? Os satélites acrescentam algo à
+volta em blocos com os pesos exatos (versão C)? Quanto disso é um espelho de pesos (Akrout 2019)?
+
 ## Status em 2026-12-04
 
 O texto do plano, a partir de "Hipótese", é o original. Esta seção resume onde estamos. Detalhes

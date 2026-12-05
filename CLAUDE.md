@@ -8,6 +8,11 @@ Plano completo (fonte da verdade para hipótese, etapas, portões e métricas):
 https://claude.ai/artifact/H2KvyJ3tL6ToUccjcZwYw6 — é um Claude Doc; leia com as
 ferramentas do conector de Docs, não com read_artifact nem web-fetch.
 
+**Direção atual (2026-12-05): os satélites, não a regra de fase.** O erro desce por um caminho de
+volta separado (pesos de escuta B, aprendidos por sincronia), em blocos de 1/8 da camada de cima,
+com volta linear (a oscilação não contribuiu na ablação). A regra de fase abaixo fica como histórico:
+funciona, mas custa 7–15× o backprop. Detalhes e motivos em `docs/plano.md` ("Direção atual").
+
 ## Ambiente
 
 - Pacotes com **uv**, nunca pip. `uv add <pkg>`, `uv add --dev <pkg>`, `uv run <cmd>`.
