@@ -28,13 +28,13 @@ import time
 
 import torch
 import torch.nn.functional as F
-from torch.nn import grad as nn_grad
 
 from metrok.data.cifar import augmented
 from metrok.data.toy import Split, batches
 from metrok.experiments.noise_probe import _phase_diff, _phase_drive, build, neuron_mean
 from metrok.experiments.tuning_probe import VecAdam, shape_like
 from metrok.metrics import accuracy
+from metrok.rules.blocks import diag_blocks, grouped_input, grouped_weight
 from metrok.seeding import (
     STREAM_AUGMENT,
     STREAM_DATA,
@@ -51,44 +51,6 @@ def listen_mask(w: torch.Tensor, frac: float, g: torch.Generator) -> torch.Tenso
     c_up, c_low = w.shape[0], w.shape[1]
     keep = torch.rand(c_up, c_low, generator=g, device=w.device) < frac
     return keep.to(w.dtype).view(c_up, c_low, *[1] * (w.dim() - 2))
-
-
-def diag_blocks(w: torch.Tensor, G: int) -> torch.Tensor:
-    """Os blocos da diagonal de W (C_cima, C_baixo, k, k) em G grupos, na forma de pesos de uma
-    convolução em grupos: (C_cima, C_baixo/G, k, k). O grupo g de cima liga só ao grupo g de baixo."""
-    c_up, c_low = w.shape[:2]
-    blocks = w.view(G, c_up // G, G, c_low // G, *w.shape[2:])
-    return torch.cat([blocks[i, :, i] for i in range(G)])
-
-
-def grouped_input(shape, w, g, layer, G: int, impl: str) -> torch.Tensor:
-    """Volta da escuta em G grupos: o grupo i de cima chega só ao grupo i de baixo.
-
-    impl "grouped": uma convolução em grupos do cudnn (algoritmos mal otimizados, custo instável).
-    impl "split": G convoluções comuns, uma por grupo, com C/G canais cada (custo C²/G estável)."""
-    if impl == "grouped":
-        return nn_grad.conv2d_input(shape, w, g, layer.stride, layer.padding, layer.dilation, G)
-    c_low = shape[1] // G
-    sub = torch.Size((shape[0], c_low, *shape[2:]))
-    parts = [
-        nn_grad.conv2d_input(sub, wi, gi.contiguous(), layer.stride, layer.padding, layer.dilation)
-        for wi, gi in zip(w.chunk(G), g.chunk(G, 1))
-    ]
-    return torch.cat(parts, 1)
-
-
-def grouped_weight(x, wshape, dz, layer, G: int, impl: str) -> torch.Tensor:
-    """Correlação ⟨Δz ⊗ ξ⟩ só dentro de cada grupo (forma da escuta em grupos)."""
-    if impl == "grouped":
-        return nn_grad.conv2d_weight(x, wshape, dz, layer.stride, layer.padding, layer.dilation, G)
-    sub = (wshape[0] // G, *wshape[1:])
-    parts = [
-        nn_grad.conv2d_weight(
-            xi.contiguous(), sub, di.contiguous(), layer.stride, layer.padding, layer.dilation
-        )
-        for xi, di in zip(x.chunk(G, 1), dz.chunk(G, 1))
-    ]
-    return torch.cat(parts)
 
 
 class Satellites:

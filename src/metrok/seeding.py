@@ -49,13 +49,16 @@ def init_weights_(model: nn.Module, generator: torch.Generator) -> None:
                     nn.init.uniform_(module.bias, -bound, bound, generator=generator)
 
 
-def load_shared_init(model: nn.Module, name: str, seed: int, init_dir: Path = INIT_DIR) -> Path:
-    """Carrega o estado inicial salvo para (name, seed); cria e salva se ainda não existe."""
+def load_shared_init(
+    model: nn.Module, name: str, seed: int, init_dir: Path = INIT_DIR, init_fn=None
+) -> Path:
+    """Carrega o estado inicial salvo para (name, seed); cria e salva se ainda não existe.
+    `init_fn(model, generator)` troca a inicialização padrão (init_weights_)."""
     path = Path(init_dir) / f"{name}_seed{seed}.pt"
     if path.exists():
         model.load_state_dict(torch.load(path, map_location="cpu"))
     else:
-        init_weights_(model, make_generator(seed, STREAM_INIT))
+        (init_fn or init_weights_)(model, make_generator(seed, STREAM_INIT))
         path.parent.mkdir(parents=True, exist_ok=True)
         torch.save(model.state_dict(), path)
     return path

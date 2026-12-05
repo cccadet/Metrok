@@ -2,6 +2,26 @@
 
 2026-12-03 · cópia do Claude Doc original: https://claude.ai/artifact/H2KvyJ3tL6ToUccjcZwYw6
 
+## Direção atual (2026-12-05): satélites, não a regra de fase
+
+A partir daqui o objeto de estudo são os **satélites com escuta em blocos**: o erro desce por um
+caminho de volta separado (pesos de escuta B), em que cada neurônio escuta só o seu bloco de 1/8 da
+camada de cima, e B é aprendido por sincronia (ruído e correlação), sem copiar W. A regra de
+dissonância de fase do plano original fica como histórico: funciona (etapas 0–2), mas calcula quase
+a regra da cadeia e custa 7–15× o backprop em tempo e 2,5–3,7× em memória.
+
+Por quê:
+
+- **Custo:** com escuta 1/8, a volta de cada convolução custa 1/8 da do backprop; na rede larga,
+  cada época ficou ~30% mais rápida (49 s contra 70 s), com ~10% menos memória.
+- **Acurácia:** com aumento de dados, 72,9 ± 0,5%, entre o backprop simples (69,6%) e o backprop com
+  ganho e limiar (74,0%). A vantagem de acurácia sem aumento era regularização.
+- **A oscilação não contribui:** a volta linear dá o mesmo resultado (ablação). Daqui em diante os
+  satélites usam volta linear; a fase sai do caminho crítico.
+
+Perguntas em aberto: a economia se mantém na ResNet-18 (etapa 3)? Os satélites acrescentam algo à
+volta em blocos com os pesos exatos (versão C)? Quanto disso é um espelho de pesos (Akrout 2019)?
+
 ## Status em 2026-12-04
 
 O texto do plano, a partir de "Hipótese", é o original. Esta seção resume onde estamos. Detalhes
@@ -413,6 +433,99 @@ Sem aumento, na seed 0 e com 50 épocas: satélites 70,7%, backprop simples 56,9
 - Na primeira tentativa os satélites rodaram com `--consolidate 10` (o padrão do script), e não 1
   como nas referências: 29% na época 10 contra 42% da referência. Rodada descartada; os logs agora
   gravam o comando completo na 1ª linha.
+
+### Etapa 3: ResNet-18, medida de custo (portão de tempo não passa)
+
+Implementação sem grafo (`models/resnet.py`, `rules/satellites.py`, `experiments/stage3.py`): ida e
+volta manuais com os kernels fundidos do PyTorch (BatchNorm, ReLU, convolução); só a volta das
+convoluções muda entre as regras. A volta manual com Wᵀ dá os mesmos gradientes do autograd
+(teste em fp64). Blocos fixos de 1/8. Lote 128, aumento de dados, `cudnn.deterministic`.
+
+| Regra | ms/passo | Memória do passo (MB) |
+|---|---|---|
+| Backprop (autograd) | 84,7 | 639 |
+| Manual, Wᵀ completo | 85,9 | 659 |
+| Blocos de W exatos (C) | 80,6 | 607 |
+| Satélites (com a sincronia a cada 10 passos) | 86,5 | 777 |
+
+Por convolução (ms, lote 128): a volta para baixo completa custa ~0,6–1,3 ms; em 8 blocos ela
+**não** fica 8× mais barata. Separada em 8 convoluções (split), fica mais lenta em todos os
+estágios; com a convolução em grupos do cudnn, cai à metade só nos estágios de 256 e 512 canais
+(0,36 contra 0,64; 0,35 contra 0,79) e piora no de 64. Com lote 512 o quadro é o mesmo.
+
+- Na ResNet-18 de CIFAR as convoluções são pequenas (64–512 canais, mapas de 32 a 4 pixels): o
+  passo é dominado por custo fixo de kernel e por banda de memória, não por conta. A volta em
+  blocos tira conta, e conta não é o gargalo aqui. Na rede larga (256-512-1024, mapas grandes)
+  era.
+- Teto da economia escolhendo o melhor kernel por camada: ~4% do passo.
+- A memória da sincronia (ruído do tamanho da entrada de cada camada) sobe o pico; dá para
+  baixar usando parte do lote.
+
+### Etapa 3: ResNet-18 larga, medida de custo (a economia volta com a largura)
+
+`--width k` multiplica os canais por k. Kernel em grupos do cudnn (`--impl grouped`) e sincronia com
+32 imagens de ruído (`--sync-batch 32`; o ruído não depende da atividade, só da forma).
+ms por passo (memória do passo em MB):
+
+| Largura | Lote | Backprop | Blocos de W (C) | Satélites | Satélites × backprop |
+|---|---|---|---|---|---|
+| ×1 | 128 | 84,9 (639) | 74,8 (604) | 76,3 (607) | **−10%** |
+| ×2 | 128 | 223,1 (1241) | 182,2 (1249) | 185,7 (1250) | **−17%** |
+| ×3 | 128 | 451,3 (1922) | 358,9 (1931) | 381,5 (1931) | **−15%** |
+| ×4 | 64 | 416,3 (1738) | 298,3 (1492) | 311,0 (1488) | **−25%** |
+
+- Com `--impl split` (8 convoluções separadas) a economia é menor em toda largura (×1: −2%; ×2: −11%).
+- ×4 com lote 128 não cabe com folga nos 6 GB: o cudnn fica sem área de trabalho e tudo empata
+  (~1080 ms); com split, falta memória. Com lote 64 a economia aparece.
+- Como na rede larga, a economia cresce quando a conta passa a dominar o passo. A memória fica
+  igual à do backprop (a volta manual guarda o mesmo que o autograd), exceto na ×4.
+
+### GPT pequeno no TinyShakespeare: os satélites ficam bem atrás (seed 0)
+
+`experiments/gpt.py`, receita do nanoGPT (`shakespeare_char`: 6 camadas, 6 cabeças, d = 384,
+contexto 256, lote 64, dropout 0,2, AdamW, 5000 iterações), em fp32. Volta manual sem grafo
+(confere com o autograd em fp64, com e sem dropout). Blocos fixos, um por cabeça (G = 6), nas 4
+camadas densas de cada bloco; atenção, LayerNorm, embeddings e saída com volta exata.
+Referência publicada do nanoGPT: melhor validação 1,4697.
+
+| Regra | Melhor validação | Validação final | Treino final | ms/iter | Memória do passo |
+|---|---|---|---|---|---|
+| Backprop (autograd) | **1,4767** (iter. 1750) | 1,7266 | 0,59 | 365 | 3819 MB |
+| Blocos de W exatos (C) | 1,6286 (iter. 5000) | 1,6286 | 1,37 | 325 | 3306 MB |
+| Satélites | 1,6839 (iter. 5000) | 1,6839 | 1,45 | 328 | 3306 MB |
+
+- **O backprop reproduz o benchmark** (1,4767 contra 1,4697).
+- **Os blocos perdem 0,15 (C) e 0,21 (satélites) de validação** em relação ao melhor do backprop.
+  É muito nessa escala. Os satélites aprendem os blocos (cos 0,97–1,00 a partir da iter. 1000)
+  e ficam ~0,06 atrás de C, pelo atraso e ruído da cópia.
+- Os blocos não sobreajustam (treino 1,37–1,45, perto da validação) e ainda melhoravam na
+  iteração 5000, mas o passo já tinha decaído ao mínimo; o backprop chega a 1,48 já na iteração
+  1750.
+- **Custo:** ~10% mais rápido por iteração (com avaliações; 7% no passo puro) e 13% menos memória,
+  mas a memória menor vem do motor manual (a versão manual com Wᵀ completo também fica em ~3,2 GB),
+  não dos blocos.
+- Provável causa da perda: com blocos fixos, o erro de cada cabeça fica no seu grupo do fluxo
+  residual em todas as camadas. A atenção mistura tokens, mas nenhuma camada densa mistura grupos
+  na volta (só o LayerNorm, pouco).
+
+### GPT: blocos embaralhados quase não ajudam (seed 0)
+
+`--shuffle`: blocos fixos, mas cada camada sorteia uma vez quais neurônios formam cada grupo, para o
+erro se misturar entre grupos ao subir pela rede.
+
+| Versão | Blocos fixos | Blocos embaralhados |
+|---|---|---|
+| C (blocos de W exatos), melhor validação | 1,6286 | 1,6099 |
+| Satélites, validação na iteração 3000 | 1,7510 | 1,7471 (rodada interrompida aqui) |
+| (backprop, melhor validação) | 1,4767 | — |
+
+- Misturar os grupos melhora só ~0,02 na versão C e ~0,004 nos satélites. **A partição não é a
+  causa principal da perda**; o mais provável é cada neurônio receber só 1/6 do erro.
+- O embaralhamento custa duas cópias com índice por camada e apaga a vantagem de tempo (satélites
+  320,8 ms/iter contra 315,6 do backprop).
+- Teste que separaria "quanto se escuta" de "estrutura" (não rodado): C com G = 2 (escuta 1/2)
+  contra escuta em faixa (o grupo, o anterior e o posterior) com G = 6 (também 1/2). Com escuta de
+  1/2, a volta custa quase o mesmo que a do backprop e o ganho de tempo no GPT some.
 
 ### Próximo passo em discussão
 
