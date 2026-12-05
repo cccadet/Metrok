@@ -434,6 +434,33 @@ Sem aumento, na seed 0 e com 50 épocas: satélites 70,7%, backprop simples 56,9
   como nas referências: 29% na época 10 contra 42% da referência. Rodada descartada; os logs agora
   gravam o comando completo na 1ª linha.
 
+### Etapa 3: ResNet-18, medida de custo (portão de tempo não passa)
+
+Implementação sem grafo (`models/resnet.py`, `rules/satellites.py`, `experiments/stage3.py`): ida e
+volta manuais com os kernels fundidos do PyTorch (BatchNorm, ReLU, convolução); só a volta das
+convoluções muda entre as regras. A volta manual com Wᵀ dá os mesmos gradientes do autograd
+(teste em fp64). Blocos fixos de 1/8. Lote 128, aumento de dados, `cudnn.deterministic`.
+
+| Regra | ms/passo | Memória do passo (MB) |
+|---|---|---|
+| Backprop (autograd) | 84,7 | 639 |
+| Manual, Wᵀ completo | 85,9 | 659 |
+| Blocos de W exatos (C) | 80,6 | 607 |
+| Satélites (com a sincronia a cada 10 passos) | 86,5 | 777 |
+
+Por convolução (ms, lote 128): a volta para baixo completa custa ~0,6–1,3 ms; em 8 blocos ela
+**não** fica 8× mais barata. Separada em 8 convoluções (split), fica mais lenta em todos os
+estágios; com a convolução em grupos do cudnn, cai à metade só nos estágios de 256 e 512 canais
+(0,36 contra 0,64; 0,35 contra 0,79) e piora no de 64. Com lote 512 o quadro é o mesmo.
+
+- Na ResNet-18 de CIFAR as convoluções são pequenas (64–512 canais, mapas de 32 a 4 pixels): o
+  passo é dominado por custo fixo de kernel e por banda de memória, não por conta. A volta em
+  blocos tira conta, e conta não é o gargalo aqui. Na rede larga (256-512-1024, mapas grandes)
+  era.
+- Teto da economia escolhendo o melhor kernel por camada: ~4% do passo.
+- A memória da sincronia (ruído do tamanho da entrada de cada camada) sobe o pico; dá para
+  baixar usando parte do lote.
+
 ### Próximo passo em discussão
 
 Os satélites são a parte mais nova até aqui: retorno separado, aprendido por sincronia, que pode
