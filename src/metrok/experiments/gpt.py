@@ -104,9 +104,10 @@ def train_one(name, seed, args, device, train_data, val_data, vocab):
     g = make_generator(seed, STREAM_DATA, device)
     history, t_train, peak, base = [], 0.0, 0, 0
     model.train()
-    for it in range(args.iters + 1):
-        if it % args.eval_every == 0 or it == args.iters:
-            n = args.eval_iters if it == args.iters else args.eval_iters_mid
+    stop = args.stop_at or args.iters  # para antes, com o mesmo cronograma de passo
+    for it in range(stop + 1):
+        if it % args.eval_every == 0 or it == stop:
+            n = args.eval_iters if it == stop else args.eval_iters_mid
             m = {
                 "iter": it,
                 "train_loss": estimate_loss(model, train_data, n, args, seed),
@@ -123,7 +124,7 @@ def train_one(name, seed, args, device, train_data, val_data, vocab):
                 f"validação {m['val_loss']:.4f}  {t_train:.0f} s{extra}",
                 flush=True,
             )
-            if it == args.iters:
+            if it == stop:
                 break
         if it == 10:  # memória e tempo medidos depois do aquecimento dos kernels
             torch.cuda.synchronize(device)
@@ -141,7 +142,7 @@ def train_one(name, seed, args, device, train_data, val_data, vocab):
         torch.cuda.synchronize(device)
         t_train += time.perf_counter() - t0
     peak = (torch.cuda.max_memory_allocated(device) - base) / 2**20
-    return {"history": history, "step_mem_mb": peak, "ms_per_iter": 1000 * t_train / args.iters}
+    return {"history": history, "step_mem_mb": peak, "ms_per_iter": 1000 * t_train / stop}
 
 
 def bench(args, device, train_data, vocab):
@@ -182,6 +183,7 @@ def main(argv=None):
     p.add_argument("--rule", nargs="+", choices=RULES, default=["backprop", "blocks-exact", "satellites"])  # fmt: skip
     p.add_argument("--seeds", type=int, nargs="+", default=[0])
     p.add_argument("--iters", type=int, default=5000)
+    p.add_argument("--stop-at", type=int, default=0, help="para nesta iteração (0 = no fim)")
     p.add_argument("--batch-size", type=int, default=64)
     p.add_argument("--block", type=int, default=256)
     p.add_argument("--lr", type=float, default=1e-3)
